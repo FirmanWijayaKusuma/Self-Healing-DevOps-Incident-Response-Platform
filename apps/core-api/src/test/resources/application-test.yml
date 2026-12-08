@@ -1,0 +1,5 @@
+# Integration tests drive OutboxPublisher directly instead of relying on the poller's timing.
+incident-platform:
+  outbox:
+    publisher:
+      enabled: false

@@ -1,0 +1,109 @@
+name: incident-platform
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-incident_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-incident}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-incident}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    # Append-only file so stream entries survive container restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Opt-in (profile "worker"): the default `up` still starts only postgres and redis.
+  # On startup Flyway applies V1..V3 (incl. table `investigations`), so the worker never depends on a
+  # manually started core-api. Healthy = /actuator/health/readiness UP (PostgreSQL reachable, app ready).
+  # Redis is not part of readiness: the outbox keeps events and retries while Redis is down.
+  # /actuator/health stays the full diagnostic view (includes Redis).
+  core-api:
+    profiles: ["worker"]
+    build:
+      context: ../apps/core-api
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"                   # container port, independent of the host POSTGRES_PORT mapping
+      POSTGRES_DB: ${POSTGRES_DB:-incident_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-incident}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-incident}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"                      # container port, independent of the host REDIS_PORT mapping
+      SERVER_PORT: "8080"                     # container port; the host port is CORE_API_PORT
+      OUTBOX_PUBLISHER_ENABLED: ${OUTBOX_PUBLISHER_ENABLED:-true}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-PT1S}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-100}
+      DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-3000}
+    ports:
+      - "${CORE_API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started            # startup order only; Redis is not required for readiness
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health/readiness || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway V1..V3.
+  ai-agent-worker:
+    profiles: ["worker"]
+    build:
+      context: ../apps/ai-agent-worker
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"                      # container port, independent of the host REDIS_PORT mapping
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"                   # container port, independent of the host POSTGRES_PORT mapping
+      POSTGRES_DB: ${POSTGRES_DB:-incident_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-incident}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-incident}
+      CONSUMER_NAME: ${WORKER_CONSUMER_NAME:-} # empty -> <hostname>-<pid>, unique per container
+      LOG_LEVEL: ${WORKER_LOG_LEVEL:-INFO}
+      MAX_DELIVERY_ATTEMPTS: ${WORKER_MAX_DELIVERY_ATTEMPTS:-5}   # processing attempts before dead-letter
+      CLAIM_MIN_IDLE_MS: ${WORKER_CLAIM_MIN_IDLE_MS:-30000}       # wait before a failed entry is retried
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      core-api:
+        condition: service_healthy            # Flyway V1..V3 done; the worker readiness gate stays as a second check
+    # Healthy = Redis reachable with the consumer group AND PostgreSQL reachable with table `investigations`.
+    # Both are mandatory for the worker (it reads from Redis and writes to PostgreSQL).
+    healthcheck:
+      test: ["CMD", "python", "-m", "agent_worker.health"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+volumes:
+  postgres-data:
+  redis-data:

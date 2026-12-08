@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-agent-worker"
+version = "0.1.0"
+description = "Consumes incident.created events from Redis Streams and stores (placeholder) investigations in PostgreSQL"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "redis>=5.2",
+    "pydantic>=2.10",
+    "psycopg[binary,pool]>=3.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "fakeredis>=2.26",
+    "testcontainers>=4.8",
+]
+
+[project.scripts]
+agent-worker = "agent_worker.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_worker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

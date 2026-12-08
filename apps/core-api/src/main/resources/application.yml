@@ -1,0 +1,62 @@
+spring:
+  application:
+    name: core-api
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:incident_platform}
+    username: ${POSTGRES_USER:incident}
+    password: ${POSTGRES_PASSWORD:incident}
+    hikari:
+      # Default is 30 s. With PostgreSQL down, requests and the readiness probe (db indicator) would hang
+      # that long; fail within 3 s instead so /actuator/health/readiness answers 503 inside the
+      # Compose healthcheck timeout (5 s).
+      connection-timeout: ${DB_CONNECTION_TIMEOUT_MS:3000}   # milliseconds
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Fail fast when Redis is down; the outbox keeps the event and retries on the next poll.
+      timeout: 2s
+      connect-timeout: 2s
+  mvc:
+    problemdetails:
+      enabled: true
+
+incident-platform:
+  outbox:
+    publisher:
+      enabled: ${OUTBOX_PUBLISHER_ENABLED:true}
+      poll-interval: ${OUTBOX_POLL_INTERVAL:PT1S}
+      batch-size: ${OUTBOX_BATCH_SIZE:100}
+
+server:
+  port: ${SERVER_PORT:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      # /actuator/health is the diagnostic view: every indicator (db, redis, diskSpace, ...), and it is
+      # DOWN/503 when any of them is down. Components are listed (status only, no details) so it shows
+      # which dependency failed.
+      show-components: always
+      probes:
+        enabled: true
+      group:
+        # /actuator/health/liveness: is the process alive? No external dependency, so a broken
+        # dependency never gets the container restarted.
+        liveness:
+          include: livenessState
+        # /actuator/health/readiness: can the API serve requests? Requires PostgreSQL (incidents,
+        # outbox, investigations, Flyway). Redis is deliberately NOT included: the API never calls Redis
+        # on the request path, and the outbox keeps events and retries while Redis is down.
+        readiness:
+          include: readinessState,db

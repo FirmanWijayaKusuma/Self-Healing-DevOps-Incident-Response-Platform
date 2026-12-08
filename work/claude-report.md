@@ -1,0 +1,1241 @@
+# Claude Code Report
+
+## Pre-commit audit (before the initial commit)
+
+Date: 2026-12-08 · Status: **Audit complete. No secrets or generated files would be committed; all tests green. One commit blocker: git identity not set. No commit; no source or data changed.**
+
+Branch `master`, 0 commits, 0 remotes, no active git hooks. The CI triggers include `master`.
+
+### 1. Required git commands
+
+`git status --short --untracked-files=all` lists **85 files** (all `??`):
+- `.github/`: `scripts/check_test_reports.py`, `workflows/ci.yml`.
+- Root: `.gitignore`, `AGENTS.md`, `CLAUDE.md`, `README.md`.
+- `apps/ai-agent-worker/`: `.dockerignore`, `Dockerfile`, `README.md`, `pyproject.toml`, 9 modules in `src/agent_worker/` (`__init__`, `backfill`, `config`, `health`, `main`, `models`, `persistence`, `processor`, `redis_consumer`), and 8 files in `tests/` (`conftest`, `test_backfill`, `test_health`, `test_models`, `test_persistence`, `test_poison_events`, `test_processor`, `test_redis_consumer`).
+- `apps/core-api/`:
+  - `.dockerignore`, `Dockerfile`, `pom.xml`;
+  - 27 Java sources in `src/main/java/…` (root, `incident/`, `investigation/`, `outbox/`);
+  - `application.yml`, migrations `V1__create_incidents.sql`, `V2__create_outbox_events.sql`, `V3__create_investigations.sql`;
+  - 12 test classes and `application-test.yml`.
+- `docs/architecture.md`, `infra/.env.example`, `infra/docker-compose.yml`.
+- `work/`: `claude-cleanup-task.md`, `claude-report.md`, `claude-task.md`, `claude-task-002.md`, `claude-task-0021.md`, `claude-task-003.md`, `claude-task-004.md`, `next-steps.md`.
+
+`git status --ignored --short` lists as ignored (`!!`):
+
+| Path | Ignored by | Size |
+|---|---|---|
+| `graphify-out/` | `.gitignore:6 graphify-out/` | 794 KB |
+| `apps/core-api/target/` | `.gitignore:2 target/` | 935 KB |
+| `apps/ai-agent-worker/.venv/` | `.gitignore:7 .venv/` | 93 MB |
+| `apps/ai-agent-worker/src/agent_worker/__pycache__/`, `tests/__pycache__/` | `.gitignore:8 __pycache__/` | – |
+| `apps/ai-agent-worker/.pytest_cache/` | `.gitignore:9 .pytest_cache/` | 16 KB |
+| `.vscode/` | `.gitignore:5 .vscode/` | 1 KB |
+| `.github/modernize/` | its own `.github/modernize/java-upgrade/.gitignore` (`**/*`) | 9 KB |
+
+`.github/modernize/` was **not created by Claude**. It is the working folder of a VS Code Java-upgrade extension (two hook scripts `recordToolUse.ps1`/`.sh` from 2026-12-08 09:09). It ignores itself, so it won't be committed; left untouched.
+
+`git check-ignore -v` output:
+- `graphify-out/` → `.gitignore:6:graphify-out/`
+- `apps/core-api/target/` → `.gitignore:2:target/`
+- `apps/ai-agent-worker/.venv/` → `.gitignore:7:.venv/`
+
+### 2. Files that will be committed
+
+The 85 files above: source, tests, migrations, Dockerfiles, Compose, CI, and docs. Checks on that set:
+
+- Excluded categories (`.env`, `.venv/`, `target/`, `__pycache__/`, `.pytest_cache/`, `graphify-out/`, `*.egg-info`, `test-results/`, `*.jar/.class/.pyc/.tar/.zip/.db/.pem/.key/.p12/.jks`, `id_rsa`, credentials files): **none** in the set.
+- `.env` files on disk: none (`infra/` contains only `.env.example` and `docker-compose.yml`).
+- Docker build output: none in the tree (images live in Docker, not in the repo).
+- All files are text (no binaries), 363 KB total. **Correction (found when staging):** 14 working copies had CRLF line endings (the audit check `grep $'\r'` missed them in Git Bash). `.gitattributes` (`* text=auto eol=lf`), added before the initial commit, makes git store all files as LF (`git ls-files --eol`: 86 × `i/lf`). The largest file is `work/claude-report.md` (80 KB); the largest source file is `test_poison_events.py` (18 KB).
+
+### 3. Secret search (files that will be committed)
+
+Pattern `password|secret|token|api_key|apikey|OPENAI_API_KEY|ANTHROPIC_API_KEY` (case-insensitive): 17 hits in 11 files, **all harmless**.
+
+| Kind | Where | Verdict |
+|---|---|---|
+| Local development default `incident` (same value as `.env.example`, overridable by env) | `infra/docker-compose.yml` (3×, `${POSTGRES_PASSWORD:-incident}`), `infra/.env.example`, `application.yml` (`${POSTGRES_PASSWORD:incident}`), worker `config.py` (default, `repr=False`), README tables | Documented dev placeholder, not a credential. See recommendation R5 |
+| Environment variable names only | `work/claude-task-004.md`, `config.py` (`env.get("POSTGRES_PASSWORD")`) | OK |
+| Testcontainers' random password | `tests/test_backfill.py`, `tests/test_persistence.py` (`container.password`) | OK |
+| Prose / comments ("no secrets", "read-only token") | `ci.yml`, `README.md`, `work/next-steps.md` | OK |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `api_key` | – | **0 hits** |
+
+Known credential formats (AWS `AKIA…`, `sk-…`, `sk-ant-…`, GitHub `gh?_…`, Slack `xox…`, Google `AIza…`, PEM private keys, JWTs, URLs with `user:pass@`): **0 hits**.
+
+Personal data: no email addresses, no local user paths (`C:\Users\…`, `AppData`), no IPs other than loopback. The only hit was "confirmation" matching "firma".
+
+### 4. Large and generated files
+
+Nothing generated or oversized is in the commit set. Generated and local-only directories are all ignored (see the table above). The `work/` task briefs and the 80 KB report are process documents: whether they belong in the repository is a decision (R3).
+
+### 5. Workflow verification
+
+**Paths in `ci.yml`.** All exist:
+- `infra/docker-compose.yml`, `apps/core-api`, `apps/core-api/pom.xml`;
+- `apps/ai-agent-worker`, `apps/ai-agent-worker/pyproject.toml`, `.github/scripts/check_test_reports.py`.
+
+Report paths (`target/surefire-reports/TEST-*.xml`, `test-results/junit.xml`) and artifact paths are relative to the right working directories.
+
+**Secrets.** No `secrets.*` and no credentials. The only expression is `${{ github.workflow }}-${{ github.ref }}`. `permissions: contents: read`; `persist-credentials: false` on all 3 checkouts.
+
+**`--expect` classes.** All exist, with enough tests:
+
+| Class / module | Expected | In source |
+|---|---|---|
+| `IncidentApiIntegrationTest` | 3 | 3 |
+| `OutboxIntegrationTest` | 2 | 2 |
+| `OutboxFailureIntegrationTest` | 2 | 2 |
+| `InvestigationIntegrationTest` | 9 | 9 |
+| `HealthIntegrationTest` | 3 | 3 |
+| `HealthWithoutRedisIntegrationTest` | 3 | 3 |
+| `tests.test_persistence` | 10 | 10 |
+| `tests.test_backfill` | 13 | 11 functions; 2 are parametrized (2 cases each), so 13 runs |
+
+**A skip makes CI fail**, re-verified in this audit:
+- **Python**: `test_persistence.py` with `DOCKER_HOST=tcp://127.0.0.1:1` gives pytest "10 skipped", exit 0; the **checker exits 1** (`0 executed (expected >= 10) TOO FEW` plus one `::error::` per skipped test).
+- **Java**: an unreachable `DOCKER_HOST` can't simulate "no Docker" on this laptop. Testcontainers Java falls back to Docker Desktop's npipe (from `~/.testcontainers.properties`), so the tests really ran (report: 2 tests, 0 skipped). The guard was therefore checked with a report in Surefire's exact format (`<skipped message="Disabled because Docker is not available"/>`): the **checker exits 1**. On GitHub, the earlier `docker info` step already fails when there is no Docker.
+
+### 6. Local database and Redis (read-only; nothing deleted or cleaned)
+
+**PostgreSQL**
+
+| Metric | Value |
+|---|---|
+| incidents / investigations | **17 / 17** (every incident has one) |
+| investigation status | 17 `COMPLETED`, 0 `FAILED` |
+| event_id origin | 9 UUID4 (from the stream), 8 UUID5 (backfill) |
+| outbox_events / unpublished | 16 / 0 |
+| incidents without an outbox row | 1: `6f4f4361-…`, the very first incident (2026-12-07 07:50, Task 001), created before the outbox (V2) existed. Its investigation comes from the backfill (UUID5). Expected |
+
+**Status of incident #17** (17th by `created_at`):
+- `fd69270a-fee2-4b85-8ee0-1370303889bd` · prometheus · `orders` · HIGH · "5xx spike after deploy" · OPEN · created 2026-12-08 04:03:16 UTC.
+- Origin: the "normal recovery" step of **smoke test A** of the retry-limit task, created through the regular `POST /api/v1/incidents`.
+- Fully consistent: outbox row published (`stream_message_id 1796702598375-0`, attempts 0); investigation `COMPLETED`, P2 error-rate, `deterministic-placeholder-v1`, `event_id` = the outbox event id `e9e106b5-…` (UUID4).
+- This is test data, not an inconsistency. **Not deleted**; whether to keep it is your call (R4).
+
+**Redis**
+
+| Item | Value |
+|---|---|
+| `incident.created` | 22 entries; group `incident-investigators`: pending **0**, lag 0 |
+| `incident.created.dead-letter` | **3 entries**, see below |
+| Consumers in the group | 9. Only `81106526d6a3-1` (current container) is active; 8 are old containers (idle 2–3 h, pending 0 each) |
+| Old keys | 8 × `agent-worker:processed:*`, the Redis marker from Task 003, unused since Task 004. TTL ~147 h, so they expire by themselves around 2026-12-14 |
+
+Dead-letter entries:
+
+| # | Entry | Format | Content |
+|---|---|---|---|
+| 1 | `1796635540789-0` (2026-12-07 09:25:40) | **old** (`streamEntryId`, `sourceStream`, `reason`, `rejectedAt`) | Task 003 smoke: invalid JSON (`'event' is not valid JSON: Expecting value`), eventId `892c7911-…` |
+| 2 | `1796635541155-0` (2026-12-07 09:25:41) | **old** | Task 003 smoke: `unsupported event type 'incident.resolved'`, eventId `00000000-…-0001` |
+| 3 | `1796702590419-0` (2026-12-08 04:03:10) | **new** metadata | Retry-limit smoke A: `originalMessageId 1796702590417-0`, `eventId smoke-not-a-uuid`, `eventType incident.created`, `deliveryCount 1`, `processingAttempts 0`, `failureType invalid-event`, `failureReason 'event' is not valid JSON: Unterminated string…`, `failedAt 2026-12-08T04:03:10Z` |
+
+All 3 are deliberate test events; no real event was dead-lettered. The stream contains both formats; a future replay tool has to handle that or the old entries can be trimmed (R4).
+
+### 7. Test results
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` | OK (exit 0); default services `postgres redis` |
+| `docker compose -f infra/docker-compose.yml --profile worker config -q` | OK (exit 0) |
+| `cd apps/core-api && mvn -B test` | **39/39 passed, 0 skipped**, BUILD SUCCESS; CI report check OK (6/6 expectations) |
+| `cd apps/ai-agent-worker && python -m pytest` | **113/113 passed, 0 skipped**; CI report check OK (`test_persistence` 10, `test_backfill` 13) |
+
+Note: the Maven log has one `ERROR … Failed to submit a listener notification task. Event loop shut down?` line from Netty/Lettuce while the Spring test contexts shut down. It doesn't fail any test (also seen before); it is cosmetic.
+
+### 8. Blockers and recommendations
+
+**Blocker**
+- **B1: git identity not set** (`user.name` and `user.email` are both unset), so `git commit` would fail. Set them before the initial commit: `git config user.name "…"` and `git config user.email "…"`, per repo or `--global`.
+
+**Recommendations** (nothing applied; each needs your decision)
+- **R1: add `.gitattributes`** (`* text=auto eol=lf`). *Done before the initial commit, as the user requested.* `core.autocrlf=true` is set on this machine and the repo has no `.gitattributes`. Today all files are LF; without it, other Windows checkouts get CRLF, which matters for future `*.sh` files and Docker builds.
+- **R2: branch name.** The current branch is `master`. CI supports both `main` and `master`. If you want `main`: `git branch -m main` before the first push.
+- **R3: `work/` in the repository?**
+  - The task briefs (`claude-task*.md`, `claude-cleanup-task.md`), `next-steps.md` and the 80 KB `claude-report.md` are process documents for the Codex ↔ Claude handoff.
+  - Option A (default): commit them; there are no secrets in them.
+  - Option B: add `work/` to `.gitignore` and keep them local.
+- **R4: local test data.** Leave it, or clean up after explicit approval:
+  - incident #17 (`fd69270a-…`) and the other smoke incidents;
+  - the 3 dead-letter test entries (2 in the old format);
+  - the 8 dead consumers (`XGROUP DELCONSUMER`, safe because pending = 0);
+  - the 8 obsolete `processed:*` keys (or let them expire around 2026-12-14).
+- **R5: production credentials.** `incident`/`incident` is a local dev default in `application.yml`, `config.py` and Compose. Fine for local use; production must set `POSTGRES_PASSWORD` from a secret store. Later: no default outside a `local` profile.
+- **R6: local report check.** When running `check_test_reports.py` locally, use `mvn -B clean test`, so no stale Surefire reports from deleted test classes are read. CI always starts from a fresh checkout and is not affected.
+- **R7: suggested commit order.**
+  1. B1 (identity).
+  2. Decide R1, R2 and R3.
+  3. `git add -A`, then check `git status` again (85 files, or fewer without `work/`).
+  4. Initial commit.
+  5. Push to a remote so the first CI run happens.
+  6. LiteLLM after that.
+
+### Changes made during this audit
+
+Only this section of `work/claude-report.md`. No changes to source, configuration, `.gitignore`, the database or Redis. Temporary files in the scratchpad (synthetic Surefire XML, JUnit XML) were deleted; `apps/ai-agent-worker/test-results/` was removed after the run. `graphify-out/` was not touched.
+
+---
+
+
+## Backlog: retry limit and poison-event handling (Python worker)
+
+Date: 2026-12-08 · Status: **Done. Compose OK, Java 39/39, Python 113/113 (0 skipped), smoke test of poison events and normal recovery passed. No commit.**
+
+### Behaviour
+
+| Error | Kind | Handling |
+|---|---|---|
+| `InvalidEventError` / `UnsupportedEventTypeError` (and `UnstorableInvestigationError`, a subclass: FK violation) | terminal | Dead-letter + XACK **at once** (`failureType` `invalid-event` / `unsupported-event-type` / `unstorable`) |
+| Processor/data error | retryable | Left pending; retried after `CLAIM_MIN_IDLE_MS` until `MAX_DELIVERY_ATTEMPTS` (default **5**). Then a `FAILED` investigation is recorded if possible, the entry is dead-lettered (`max-attempts-exceeded`), and it is acked |
+| Worker crash/kill during processing | poison pill | Counts as an attempt (counter incremented *before* processing). After the limit: give up without processing again |
+| Redis connection error, PostgreSQL unavailable | transient | Attempt **refunded**; entry pending; run-loop backoff. **Never** dead-lettered by the limit and never marked `FAILED` |
+
+**Why not use Redis' delivery counter for the decision?** `XPENDING` `times_delivered` also grows on every redelivery during an outage: the tests show 6 deliveries with an attempt budget of 2. So the decision uses a separate counter `agent-worker:attempts:{stream}:{entryId}` (hash `attempts`, `last_error`; TTL 7 days; deleted on ack and dead-letter). `times_delivered` is still reported as `deliveryCount`. Known edge case: if Redis is down exactly when an attempt should be refunded, that one attempt stays counted (logged as a warning).
+
+**FAILED investigation:** `InvestigationRecord.failed()` uses `status FAILED`, summary `Investigation failed after N attempt(s): <reason>`, `priority`/`category`/`root_cause`/`confidence` NULL, and the processor version. It is saved with the existing `ON CONFLICT DO NOTHING`, so it can **never** replace a `COMPLETED` (or any) investigation of that event or incident; then `investigation=existing-kept` is recorded on the dead-letter entry. If the incident is missing, the value is `not-recorded`. If PostgreSQL is down while recording, the entry stays pending and the next delivery goes straight to give-up.
+
+**Dead-letter metadata** (requirement 3): `originalStream`, `originalMessageId`, `eventId`, `eventType`, `deliveryCount`, `failureReason`, `failedAt`, plus `processingAttempts`, `failureType`, `consumer`, `originalFields` (for replay), and `investigation` (only for max-attempts). **This changes the format:** the old fields `streamEntryId`, `sourceStream`, `reason` and `rejectedAt` were replaced. There are no consumers of the dead-letter stream yet.
+
+### Files
+
+**Modified**
+
+- `apps/ai-agent-worker/src/agent_worker/config.py`: `max_delivery_attempts` (env `MAX_DELIVERY_ATTEMPTS`, default 5, must be ≥ 1).
+- `apps/ai-agent-worker/src/agent_worker/redis_consumer.py`:
+  - attempt counter (`_begin_attempt`, `_refund_attempt`, `_record_error`, `_last_error`), `delivery_count()` via `XPENDING`, `_give_up()`;
+  - `_dead_letter()` with metadata, replacing `_reject`;
+  - `_ack()` now also deletes the attempt counter;
+  - new `Outcome.DEAD_LETTERED`; module docstring rewritten.
+- `apps/ai-agent-worker/src/agent_worker/persistence.py`: `InvestigationRecord.failed(...)`.
+- `apps/ai-agent-worker/tests/test_redis_consumer.py`: 2 asserts moved to the new dead-letter field names.
+- `apps/ai-agent-worker/tests/test_persistence.py`: +2 tests on real PostgreSQL (FAILED stored; FAILED never overwrites COMPLETED).
+- `.github/workflows/ci.yml`: `--expect tests.test_persistence=10`.
+- `infra/docker-compose.yml`: worker env `MAX_DELIVERY_ATTEMPTS: ${WORKER_MAX_DELIVERY_ATTEMPTS:-5}` and `CLAIM_MIN_IDLE_MS: ${WORKER_CLAIM_MIN_IDLE_MS:-30000}` (same defaults as the code; overridable).
+- `infra/.env.example`: the two `WORKER_*` variables.
+- `README.md`: worker section (retry limit, poison events), FAILED status, Compose settings, dead-letter inspection, test count.
+- `docs/architecture.md`: outcome table with kinds, new section "Retry limit and poison events" (counter, refund, FAILED, dead-letter fields table), FAILED in the investigations table, roadmap.
+- `apps/ai-agent-worker/README.md`: flow diagram, retry-limit paragraph, `MAX_DELIVERY_ATTEMPTS` in config, tests.
+
+**Created**
+
+- `apps/ai-agent-worker/tests/test_poison_events.py` (17 tests, fakeredis + fake repository).
+
+Not changed: Java code, migrations, API contracts, outbox, backfill, `graphify-out/`. No LiteLLM.
+
+### Tests (requirement 6)
+
+| Requirement | Test(s) |
+|---|---|
+| Transient Redis failure keeps retrying | `test_transient_redis_failure_mid_processing_keeps_retrying_beyond_the_limit` (`pipeline()` fails 5× with a budget of 2, then PROCESSED, no dead-letter); `test_transient_redis_outage_in_run_loop_keeps_retrying_beyond_the_limit` (run loop, 6 failed polls) |
+| Transient PostgreSQL failure keeps retrying | `test_transient_postgres_failure_keeps_retrying_beyond_the_limit[lookup/save]`: 6 deliveries with a budget of 2; `times_delivered == 6` but the attempt counter is 0; PROCESSED after recovery |
+| Processor failure retried up to the limit | `test_processor_failure_is_retried_until_the_limit_then_dead_lettered_and_acked` (FAILED, FAILED, DEAD_LETTERED); `test_failure_below_the_limit_recovers_and_clears_the_attempt_counter` |
+| Dead-letter + ack after the limit | Same test: full metadata dict compared exactly, pending empty, counter deleted, next poll empty |
+| Delivery count correct | `test_delivery_count_matches_redis_times_delivered` (1, 2, 3 = XPENDING, dead-letter "4"); immediate rejects carry `deliveryCount 1` |
+| Next event still processed | `test_poison_event_does_not_block_other_events`: good events processed in the same polls as the retries, and after the dead-letter |
+| COMPLETED never overwritten by FAILED | `test_completed_investigation_is_never_overwritten_by_failed` (fake); `test_failed_record_never_overwrites_a_completed_investigation` (real PostgreSQL); `test_event_with_completed_investigation_is_acked_without_processing` |
+| Extra | crash counting (`BaseException` stand-in); incident missing gives `not-recorded`; DB down while recording FAILED gives pending, then give-up without reprocessing; FAILED row content; config default and validation |
+
+**Mutation check** (temporary code edits, file restored byte-identical afterwards):
+- Removing the refund makes `test_transient_postgres_failure_…[save]` fail.
+- Removing the crash pre-check makes the crash test and the DB-down-while-recording test fail.
+
+### Validation
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` / `--profile worker config -q` | OK / OK |
+| `cd apps/core-api && mvn -B test` | **39/39**, BUILD SUCCESS |
+| `cd apps/ai-agent-worker && python -m pytest` | **113/113** (94 + 17 + 2), 0 skipped; CI report check OK (`test_persistence` 10, `test_backfill` 13) |
+
+### Smoke test
+
+**A. Terminal event and normal recovery** (real stack, worker image rebuilt, `up -d --wait` healthy):
+- `XADD incident.created` with `eventId=smoke-not-a-uuid` and an invalid JSON `event` was dead-lettered at once with `originalStream=incident.created`, `originalMessageId`, `eventId=smoke-not-a-uuid`, `eventType=incident.created`, `deliveryCount=1`, `processingAttempts=0`, `failureType=invalid-event`, `failureReason='event' is not valid JSON…`, `failedAt`, `consumer`, `originalFields`. Pending 0.
+- Then POST incident `fd69270a-…` → GET investigation 200 `COMPLETED`.
+
+**B. Retry limit with real Redis and PostgreSQL.**
+- Setup: scratchpad script with the production `StreamConsumer`, its own `smoke.*` stream, `MAX_DELIVERY_ATTEMPTS=3`, `CLAIM_MIN_IDLE_MS=1000`, and a processor stub that fails for one incident.
+- Logs: `attempt 1/3`, `2/3`, `3/3 giving up`, then `event dead-lettered type=max-attempts-exceeded deliveries=3 attempts=3`. The good event was stored between attempts 1 and 2. A new event published after the dead-letter was stored too. Pending 0, dead-lettered after 4.2 s.
+- API: poison incident → **200 `FAILED`** ("Investigation failed after 3 attempt(s): ValueError: …"); the good and late incidents → 200 `COMPLETED`.
+- Cleanup: deleted the `smoke.*` Redis keys and the 3 SMOKE incidents with their investigations. Final DB: 17 incidents / 17 investigations; main stream pending 0. The smoke-A entry stays in `incident.created.dead-letter` as an example.
+
+### Decisions
+
+- Budget = **processing attempts**, not Redis deliveries. This is what makes "outages never dead-letter" exact, while crashes still count.
+- `UnstorableInvestigationError` (FK) stays **terminal**: the incident is written in the same transaction as the outbox row, so a missing incident can't come back by retrying.
+- `FAILED` is written by the worker only after the retry budget, never for outages. `FAILED` blocks a later automatic `COMPLETED` for that event or incident (unique constraints); replay therefore needs an explicit step (roadmap).
+- Dead-letter field names were changed to the requested metadata (the stream has no consumers yet).
+
+### Blockers / next steps
+
+- No blockers.
+- Next, as agreed: **review all untracked files, then the initial commit**. LiteLLM only after the Git baseline.
+- Open: metrics (retries, dead-letters, lag), a dead-letter replay tool, cleanup of dead consumers.
+
+---
+
+
+## Backlog: investigation backfill for incidents without one
+
+Date: 2026-12-08 · Status: **Implemented and tested. After the user reviewed the dry-run, they approved `--apply` and it was run on the local database: 8 created, 0 skipped, 0 failed. No commit.**
+
+### Command
+
+```sh
+python -m agent_worker.backfill            # dry-run (default)
+python -m agent_worker.backfill --apply    # create missing investigations
+```
+
+| Requirement | Implementation |
+|---|---|
+| Explicit command | `apps/ai-agent-worker/src/agent_worker/backfill.py`, argparse `--apply` |
+| Dry-run is the default and writes nothing | Prints the count and an ID / service / severity / `created_at` table. Queries run in `SET TRANSACTION READ ONLY`, so the database itself would refuse a write |
+| Only incidents without an investigation | `WHERE NOT EXISTS (SELECT 1 FROM investigations WHERE incident_id = i.id)`, ordered by `created_at, id` |
+| Never overwrite existing investigations | Saved through the existing `PostgresInvestigationRepository.save()` (`INSERT … ON CONFLICT DO NOTHING`). A conflict is reported as `SKIPPED` |
+| `deterministic-placeholder-v1` | The unchanged `PlaceholderInvestigationProcessor`. Its input is a rebuilt `IncidentCreatedEvent` that passes the same pydantic validation as a stream entry (`to_incident_created`) |
+| Stable synthetic `event_id` | `uuid5(BACKFILL_NAMESPACE, str(incident_id))`, where `BACKFILL_NAMESPACE = 19bbb7b0-6502-59cf-a32c-1aba8d636357` (= `uuid5(NAMESPACE_URL, "urn:incident-platform:investigation-backfill")`, hardcoded and pinned by a test). As a version-5 UUID it can't collide with outbox IDs, which are UUID4 |
+| Safe to re-run, no duplicates | Only candidates without an investigation are listed, plus `UNIQUE(event_id)` and `UNIQUE(incident_id)` with `ON CONFLICT DO NOTHING` |
+| One transaction per incident | One `repository.save()` per incident, each with its own pool connection and commit |
+| Counts | `summary: succeeded=N skipped=N failed=N`, plus `not_attempted=N` if PostgreSQL drops mid-run. Exit 0 only if nothing failed |
+
+**Failure handling:**
+- A processing error, validation error or FK violation (incident deleted after listing) is logged as `FAILED <id> <reason>`, and the run continues.
+- If PostgreSQL becomes unavailable, the run stops: the rest would only time out, and a re-run is safe.
+- Before V3 (table missing), the command reports "core-api must apply Flyway migration V3" and exits 1.
+
+### Files
+
+**Created**
+- `apps/ai-agent-worker/src/agent_worker/backfill.py`
+- `apps/ai-agent-worker/tests/test_backfill.py`: 13 tests on Testcontainers PostgreSQL 17 with core-api's Flyway V1..V3
+
+**Modified**
+- `.github/workflows/ci.yml`: adds `--expect tests.test_backfill=13`, so CI fails if these tests skip.
+- `README.md`: backfill commands; the test overview now shows 94 Python tests.
+- `apps/ai-agent-worker/README.md`: new "Backfill" section and test note.
+- `docs/architecture.md`: the roadmap backfill item now says the tool exists; the run is still open.
+
+Not changed: processor, persistence, consumer, models, Java code, migrations, Compose, API contracts, `graphify-out/`. Nothing added for LLM, LiteLLM, MongoDB, Kafka or Debezium.
+
+### Tests (`tests/test_backfill.py`, 13)
+
+| Requirement | Test |
+|---|---|
+| Dry-run doesn't change the database | `test_dry_run_lists_incidents_without_investigation_and_writes_nothing`: full snapshot before and after is equal; output has the count, ID/service/severity/created_at in `created_at` order, and leaves out the covered incident. Also `test_dry_run_on_fully_covered_database_reports_zero` |
+| `--apply` creates investigations | `test_apply_creates_placeholder_investigations_with_synthetic_event_ids`: event_id = UUID5, `COMPLETED`, P1/availability and P3/latency, `processor_version`, `root_cause`/`confidence` NULL |
+| `--apply` twice is idempotent | `test_apply_twice_is_idempotent`: second run has 0 candidates, `succeeded=0 skipped=0 failed=0`, and the table snapshot (ids, timestamps) is identical |
+| Existing investigation not overwritten | `test_existing_investigation_is_not_overwritten`: the pre-existing row stays byte-identical. Also `test_investigation_created_after_listing_is_skipped_not_overwritten` (race with the worker gives `SKIPPED`; the worker's row is kept) |
+| One failure doesn't cancel the others | `test_one_failing_incident_does_not_stop_or_roll_back_the_others[processor_raises / incident_deleted_after_listing]`: 2 created, 1 failed, both neighbours committed. A re-run processes only the missing one. Also `test_apply_exit_code_is_1_when_an_incident_fails` |
+| Other | Synthetic ID pinned and stable (`test_synthetic_event_id_is_stable_uuid5_per_incident`); unreachable DB exits 1 for dry-run and apply; missing V3 exits 1 with the Flyway hint |
+
+### Validation
+
+| Command | Result |
+|---|---|
+| `cd apps/core-api && mvn -B test` | **39/39 passed**, BUILD SUCCESS |
+| `cd apps/ai-agent-worker && python -m pytest` | **94/94 passed** (81 + 13 new), 0 skipped |
+| CI report check (`--expect tests.test_persistence=8 --expect tests.test_backfill=13`) | 94 passed, 0 skipped, both expectations OK |
+| `python -m agent_worker.backfill` (local DB, from `.venv`) | exit 0, see below |
+| Same inside the rebuilt worker container (`compose exec ai-agent-worker python -m agent_worker.backfill`) | exit 0, same counts. The image was rebuilt because it predated `backfill.py`; the worker came back healthy |
+
+### Dry-run on the local database (2026-12-08)
+
+```
+DRY RUN: nothing is written. Re-run with --apply to create the missing investigations.
+incidents: 16 total, 8 with investigation, 8 without investigation
+INCIDENT_ID                           SERVICE               SEVERITY  CREATED_AT
+6f4f4361-aa66-412a-a014-416b99d7b7f7  checkout              HIGH      2026-12-07T07:50:39.298093+00:00
+72bf84a3-a3d0-4b44-9bfa-61abc7a14c65  checkout              HIGH      2026-12-07T09:07:16.261866+00:00
+a20773ff-bce2-47f9-8827-47f94af1e0cf  checkout              CRITICAL  2026-12-07T09:25:33.473670+00:00
+ae3eab0b-6977-4490-8d0d-3637857431be  checkout              MEDIUM    2026-12-07T09:25:33.666365+00:00
+564a83ab-7938-431c-81ce-c9de4f81561d  checkout              MEDIUM    2026-12-07T09:26:42.489969+00:00
+56984c71-deb8-44e3-b952-20f3208ef41c  payments              LOW       2026-12-07T09:27:01.962414+00:00
+9f2a9fda-4e6f-4d53-acc0-20dadbdc40e2  payments              LOW       2026-12-07T09:28:10.695272+00:00
+be9b872a-6c3f-49d1-970f-43a0f244581f  payments              LOW       2026-12-07T09:29:49.962589+00:00
+```
+
+These are exactly the 8 pre-V3 incidents noted in Task 004. Before and after the dry-run: incidents 16, investigations 8, `max(updated_at)` unchanged at 2026-12-08 02:59:37.692653+00. Nothing was written.
+
+### Decisions
+
+- **Backfilled rows look like worker rows** (same processor, same `COMPLETED` status, same repository). They are recognisable by their UUID5 `event_id` (`version == 5`); no schema change or marker column was added.
+- **Synthetic event id is UUID5 of the incident id** and not of an outbox event. The original outbox event IDs still exist in `outbox_events`, but using them would make a later real redelivery look like a duplicate of a backfill row, which is ambiguous. The fixed namespace keeps the IDs clearly separate.
+- **Database unavailable means stop, not continue**: continuing would only collect timeouts. Other errors are per-incident and the run continues.
+- **No `--limit` or filter flags**: not required for 8 rows. Easy to add later if needed.
+
+### `--apply` on the local database (run after the user approved it)
+
+```
+APPLY: 8 incident(s) without investigation, processor deterministic-placeholder-v1
+CREATED  6f4f4361-aa66-412a-a014-416b99d7b7f7  event_id=8e086dc1-5065-5f93-bedf-6ea2233d4aca  P2 error-rate
+CREATED  72bf84a3-a3d0-4b44-9bfa-61abc7a14c65  event_id=fd291992-8351-5f67-bb90-f7b6ee8cc013  P2 availability
+CREATED  a20773ff-bce2-47f9-8827-47f94af1e0cf  event_id=858f9827-12ae-513a-afe4-a2039ce2e9ea  P1 availability
+CREATED  ae3eab0b-6977-4490-8d0d-3637857431be  event_id=80eb1ca8-2df0-588a-a69d-f872c48a5eda  P3 latency
+CREATED  564a83ab-7938-431c-81ce-c9de4f81561d  event_id=0645f929-6821-5c03-b94c-1476cea7e129  P3 latency
+CREATED  56984c71-deb8-44e3-b952-20f3208ef41c  event_id=39d4fc3a-6df2-5255-9317-40df68354af5  P4 availability
+CREATED  9f2a9fda-4e6f-4d53-acc0-20dadbdc40e2  event_id=aeb0eb64-0890-556c-9be2-ac19c01e7386  P4 availability
+CREATED  be9b872a-6c3f-49d1-970f-43a0f244581f  event_id=3200ae7e-27b7-575d-98f5-3931b0627b29  P4 availability
+summary: succeeded=8 skipped=0 failed=0      (exit 0)
+```
+
+Dry-run afterwards: `incidents: 16 total, 16 with investigation, 0 without investigation` (exit 0).
+API check: `GET /api/v1/incidents/6f4f4361-…/investigation` returns 200 with `COMPLETED`, P2 error-rate, `processorVersion` `deterministic-placeholder-v1`, and `eventId` `8e086dc1-…` (UUID5).
+
+### Blockers / next step
+
+- No blockers. Every incident in the local database now has an investigation.
+- Next in the agreed order: retry limit and poison-event handling → review untracked files → initial commit → LiteLLM.
+
+---
+
+
+## Backlog: CI pipeline (GitHub Actions)
+
+Date: 2026-12-08 · Scope: `work/next-steps.md` item "Add CI" · Status: **Workflow written; every job's steps run locally and pass. Not yet run on GitHub (no commit or remote; it will run on the first push). No commit.**
+
+### Files
+
+**Created**
+
+- `.github/workflows/ci.yml`: three parallel jobs on `ubuntu-24.04`. Triggers: push to `main`/`master`, `pull_request`, `workflow_dispatch`. `permissions: contents: read`; checkout with `persist-credentials: false`; concurrency cancels superseded runs.
+  - `compose`:
+    - `docker compose version`;
+    - `config -q` for the default and `--profile worker` setups;
+    - a check that the default services are exactly `postgres redis`.
+  - `java`:
+    - `actions/setup-java@v6` (Temurin 25, `cache: maven` keyed on `apps/core-api/pom.xml`);
+    - `docker info`;
+    - `mvn -B test`;
+    - report check with `--expect` for the 6 Testcontainers classes (22 tests);
+    - surefire reports uploaded on failure.
+  - `python`:
+    - `actions/setup-python@v7` (3.14, `cache: pip` keyed on `pyproject.toml`);
+    - `docker info`;
+    - `pip install -e ".[dev]"`;
+    - `python -m pytest --junitxml=test-results/junit.xml`;
+    - report check with `--expect tests.test_persistence=8`;
+    - JUnit report uploaded on failure.
+- `.github/scripts/check_test_reports.py` (stdlib only). Reads JUnit XML (Surefire or pytest) and fails when any test was skipped or failed, when no tests were found, or when a named class/module executed fewer tests than `--expect NAME=COUNT`.
+
+**Modified**
+
+- `README.md`
+  - Layout entry for the CI workflow.
+  - "Test" section rewritten: local commands for Java, Python and Compose, and what each suite covers (39 / 81 tests).
+  - New "CI" section: jobs, report check, security, and how to run the same check locally.
+- `.gitignore`: adds `test-results/` (pytest JUnit output).
+
+Not changed: application source, tests, migrations, Docker Compose, API contracts, `docs/architecture.md` (not needed), `graphify-out/` (still ignored).
+
+### Why a report check?
+
+The integration tests skip themselves when Docker is unavailable:
+- Java uses `@Testcontainers(disabledWithoutDocker = true)`;
+- Python uses `pytest.mark.skipif`.
+
+Both runners then exit 0, so CI would pass green without running them. Changing the tests to fail instead would hurt local use, so CI enforces it from outside:
+- an explicit `docker info` step fails early if Docker is missing;
+- the report check rejects any skipped test and checks the minimum counts per Testcontainers class/module.
+
+Proven by a negative test: running `tests/test_persistence.py` with `DOCKER_HOST=tcp://127.0.0.1:1` makes pytest report "8 skipped", exit 0. The checker then exits **1** with `tests.test_persistence: 0 executed (expected >= 8) TOO FEW` plus one `::error::` line per skipped test.
+
+### Action versions
+
+These were checked against the live GitHub tags with `git ls-remote`, and the inputs against each `action.yml`: `actions/checkout@v7`, `actions/setup-java@v6`, `actions/setup-python@v7`, `actions/upload-artifact@v7`. All four use **node24**, so there are no Node 20 deprecation warnings. Every input used (`cache`, `cache-dependency-path`, `persist-credentials`, `if-no-files-found`, `retention-days`) exists in those versions.
+
+### Commands and results (local run of each CI job, foreground, in workflow order)
+
+| Job / step | Command | Result |
+|---|---|---|
+| lint | `actionlint` via Docker image `rhysd/actionlint` | **Not run: blocked by the local permission policy.** Fallback: YAML parsed with PyYAML; triggers, permissions, jobs and steps as intended |
+| compose | `docker compose version` | v5.7.1 |
+| compose | `docker compose -f infra/docker-compose.yml config -q` | OK |
+| compose | `docker compose -f infra/docker-compose.yml --profile worker config -q` | OK |
+| compose | default services check | `postgres redis`, OK |
+| java | `docker info` | Docker 29.9.3 |
+| java | `mvn -B clean test` (`clean` stands in for CI's fresh checkout) | **39/39 passed, 0 skipped**, BUILD SUCCESS, 41 s |
+| java | `check_test_reports.py --expect … target/surefire-reports/TEST-*.xml` | 11 reports, 39 passed, 0 skipped; 6/6 expectations OK, exit 0 |
+| python | fresh venv `py -3.14 -m venv` (Python 3.14.7), not the existing `.venv` | OK |
+| python | `pip install -e ".[dev]"` | OK in 42 s (redis 8.2.0, pydantic 2.14.4, psycopg 3.3.9, pytest 9.2.0, fakeredis 2.41.0, testcontainers 4.15.0) |
+| python | `python -m pytest --junitxml=test-results/junit.xml` | **81/81 passed, 0 skipped**, 14 s |
+| python | `check_test_reports.py --expect tests.test_persistence=8 …` | 81 passed, 0 skipped; `tests.test_persistence: 8 executed`, exit 0 |
+| guard | same pytest with `DOCKER_HOST=tcp://127.0.0.1:1`, then the checker | pytest "8 skipped" exit 0; **checker exit 1** (as intended) |
+
+Afterwards I removed the generated `apps/ai-agent-worker/test-results/` and the scratch venv.
+
+### Decisions
+
+- **Enforce from the outside instead of changing the tests.** Local runs without Docker can still skip; CI cannot pass that way.
+- `--expect` uses "at least" counts, so adding tests doesn't break CI; removing or disabling integration tests does. When adding integration tests, raise the counts in `ci.yml`.
+- Runner pinned to `ubuntu-24.04` instead of `ubuntu-latest`, so image changes are explicit.
+- Maven comes from the runner image (Maven 3.9.x on ubuntu-24.04). Locally it was 3.10.2. The pom has no enforcer rule, so 3.9 works.
+- Caches: `setup-java` caches `~/.m2/repository` keyed on the pom; `setup-python` caches pip downloads keyed on `pyproject.toml`. Both hold only public artifacts, never credentials.
+- Action tags are major versions (`@v7`), not commit SHAs. Pinning to SHAs plus Dependabot is a possible hardening step.
+
+### Blockers / open points
+
+- **The workflow has not run on GitHub yet.** The repository has no commits and no remote, so the first real run happens after the initial commit and push. Local runs cover every step except the runner setup actions themselves (`setup-java`/`setup-python` downloads and caching).
+- `actionlint` could not run (permission policy). If you want it: allow it, or run `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint .github/workflows/ci.yml` yourself.
+
+### Next steps (order given by the user)
+
+1. Backfill investigations for the 8 old incidents.
+2. Retry limit and poison-event handling.
+3. Review all untracked files.
+4. Initial commit.
+5. LiteLLM integration as the AI processor.
+
+---
+
+
+## Backlog priority 4: health semantics
+
+Date: 2026-12-08 · Scope: `work/next-steps.md` item 4 ("Decide health semantics") · Status: **Done. Java 39/39, Python 81/81, Compose smoke test including Redis and PostgreSQL outages passed. No commit.**
+
+### Result
+
+| Probe | Checks | Redis down | PostgreSQL down |
+|---|---|---|---|
+| core-api `/actuator/health` (diagnostic) | all components, listed by status | 503, `redis: DOWN` | 503 (~3.5 s) |
+| core-api `/actuator/health/liveness` | `livenessState` only | 200 | 200 (8 ms) |
+| core-api `/actuator/health/readiness` (**Compose healthcheck**) | `readinessState` + `db` | **200** | 503 (3.0 s) |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis ping + consumer group, PostgreSQL + table `investigations` | unhealthy | unhealthy |
+
+### Files
+
+**Modified**
+
+- `apps/core-api/src/main/resources/application.yml`
+  - `management.endpoint.health.show-components: always`: the diagnostic view names the failed component (status only, no details).
+  - Health group `liveness`: `include: livenessState`.
+  - Health group `readiness`: `include: readinessState,db`, so Redis is **not** included.
+  - `spring.datasource.hikari.connection-timeout: ${DB_CONNECTION_TIMEOUT_MS:3000}`. See the finding below.
+- `infra/docker-compose.yml`
+  - core-api healthcheck now uses `curl -fsS http://localhost:8080/actuator/health/readiness`.
+  - core-api `depends_on redis` changed from `service_healthy` to `service_started` (startup order only).
+  - Adds `DB_CONNECTION_TIMEOUT_MS` passthrough.
+  - Worker unchanged: still `depends_on` redis + postgres + core-api healthy, same healthcheck. Comments explain that both dependencies are mandatory.
+- `apps/ai-agent-worker/src/agent_worker/health.py`
+  - Split into `check_dependencies(client, repository, settings)` (testable) and `check(settings)` (builds real clients).
+  - **Bug fix:** the probe's Redis client now has `retry=Retry(NoBackoff(), 0)`. See the finding below.
+- `infra/.env.example`: adds `DB_CONNECTION_TIMEOUT_MS=3000`.
+- `README.md`
+  - Run section uses `/actuator/health/readiness`.
+  - Endpoints table has the three health URLs.
+  - New "Health semantics" table.
+  - Env table has `DB_CONNECTION_TIMEOUT_MS`.
+- `docs/architecture.md`: startup order, new "Health semantics" section, endpoint list.
+- `apps/ai-agent-worker/README.md`: health check section.
+
+**Created**
+
+- `apps/core-api/src/test/java/com/incidentplatform/core/health/HealthIntegrationTest.java` (3 tests, all dependencies up):
+  - the diagnostic view lists `db` and `redis` as UP;
+  - readiness contains `db` and `readinessState` but **no** `redis`;
+  - liveness contains neither `db` nor `redis`.
+- `apps/core-api/src/test/java/com/incidentplatform/core/health/HealthWithoutRedisIntegrationTest.java` (3 tests). Its own context runs only PostgreSQL, with Redis pointed at `127.0.0.1:1`:
+  - diagnostic view returns 503, `redis` DOWN, `db` UP;
+  - readiness and liveness return 200;
+  - POST incident returns 201. After `publishPending()`, the outbox row is unpublished with `attempts > 0` and `last_error` set, and readiness is still 200.
+- `apps/ai-agent-worker/tests/test_health.py` (10 tests):
+  - all up means no problems;
+  - Redis down (`FakeServer.connected = False`) means unhealthy;
+  - PostgreSQL down means unhealthy;
+  - both down reports both;
+  - table missing, consumer group missing and stream missing each make it unhealthy;
+  - `main()` exit code and output (2 cases);
+  - real clients against closed ports exit 1 in **under 8 s**.
+
+API contracts for incident and investigation were not changed. No outbox or investigation logic changed. `graphify-out/` was not touched.
+
+### Findings fixed along the way
+
+1. **Worker probe took ~27 s when Redis was unreachable.** `health.py` built its Redis client with redis-py's default retries, which `main.build_client` had already turned off. That is longer than the 10 s healthcheck timeout. Measured on Windows: Redis 27.1 s before, ~2 s after; the whole probe took 5 s with both dependencies down. The new test asserts it stays under 8 s.
+2. **core-api readiness hung while PostgreSQL was down.** The `db` indicator waited for Hikari's default 30 s `connection-timeout`, so curl gave up after 10 s with no response. Docker still marked it unhealthy, but only through the probe timeout. With a 3 s timeout, readiness answers **503 in 3.0 s**. API requests during a database outage now fail after 3 s instead of 30 s; the status code is unchanged (500).
+
+### Validation
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` | OK; default services still `postgres redis` |
+| `... --profile worker config -q` | OK |
+| `... --profile worker build` | both images built |
+| `... --profile worker up -d --wait` | rc 0 in 36 s; all 4 healthy |
+| `mvn -B test` | **39/39 passed** (33 + 6 new), BUILD SUCCESS. Re-run after the Hikari change: 39/39 |
+| `.venv/Scripts/python -m pytest` | **81/81 passed** (71 + 10 new) |
+
+### Smoke test (main stack)
+
+1. **All up.**
+   - `/actuator/health` returns 200 with components `db, diskSpace, livenessState, ping, readinessState, redis, ssl`, all UP.
+   - `/readiness` returns 200 with `{db, readinessState}`; `/liveness` returns 200 with `{livenessState}`.
+   - POST incident `1be0b92b-…` → GET investigation 200 (`COMPLETED`, P2 error-rate).
+2. **Redis stopped.**
+   - `/actuator/health` 503 with `redis: DOWN`; `/readiness` 200; `/liveness` 200.
+   - POST incident returned **201** (`53bf5f89-…`); its outbox row was unpublished with `attempts=2`.
+   - The worker probe reported "redis: unreachable". After 38 s: **core-api healthy, worker unhealthy**.
+3. **Redis started.**
+   - The incident created during the outage got its investigation (200 after ~30 s), via the outbox retry and worker reconnect.
+   - All probes back to 200; both containers healthy; worker restart count 0.
+4. **PostgreSQL stopped.**
+   - `/readiness` 503 in 3.0 s; `/actuator/health` 503; `/liveness` 200; GET incident 500 in 3.0 s.
+   - Worker probe exit code 1 with "postgresql: PoolTimeout".
+   - After ~42–52 s: core-api **unhealthy**, worker **unhealthy**.
+5. **PostgreSQL started.**
+   - Both healthy again within ~10–25 s, restart counts 0.
+   - Worker probe printed "ready". A new POST → GET investigation returned 200.
+   - Final `up -d --wait` rc 0; pending entries 0.
+
+### Decisions
+
+- Redis is excluded from core-api readiness: no request path touches Redis, and the outbox gives durability while Redis is down. Redis problems still show in the diagnostic `/actuator/health`.
+- Liveness has no external dependencies, so a dependency outage never causes a restart loop. (Compose doesn't restart on unhealthy anyway, but Kubernetes would.)
+- `depends_on redis: service_started` for core-api, so a Redis outage at startup doesn't block the API either. The worker still requires Redis to be healthy.
+- `show-components: always` without `show-details`: component names and status only, no hosts, versions or errors exposed.
+
+### Notes / blockers
+
+- No blockers.
+- After a PostgreSQL outage, core-api returns to `healthy` only at its next healthcheck (interval 10 s). An `up -d --wait` run in that window fails with "dependency failed to start: core-api is unhealthy". Waiting about 10 s and repeating returns rc 0.
+- The planned order of the next steps, as given by the user: 1) CI for Java + Python, 2) backfill investigations for the 8 old incidents, 3) retry limit and poison-event handling, 4) initial commit after review, 5) LiteLLM as the first AI processor. `work/next-steps.md` was left for Codex to update.
+
+---
+
+
+## Backlog priority 1: core-api in Docker Compose (profile `worker`)
+
+Date: 2026-12-08 · Scope: `work/next-steps.md` priority 1 · Status: **Done. Fresh startup applies V1–V3 with no manual core-api run. Java 33/33, Python 71/71. No commit.**
+
+```text
+docker compose --profile worker up -d --build --wait
+  → postgres + redis healthy
+  → core-api starts, Flyway V1..V3, GET /actuator/health UP → healthy
+  → ai-agent-worker starts (depends_on core-api: service_healthy) → healthy
+  → POST incident → investigation stored → GET investigation 200
+```
+
+### Files
+
+**Created**
+
+- `apps/core-api/Dockerfile`: multi-stage build.
+  - Build stage `maven:3.9-eclipse-temurin-25` runs `dependency:go-offline` as a cached layer, then `package -DskipTests`, then Spring Boot `jarmode=tools extract --layers --launcher`.
+  - Runtime stage `eclipse-temurin:25-jre`: one image layer per Boot jar layer, non-root uid 10001, exec-form `JarLauncher` (SIGTERM goes to the JVM), `-XX:MaxRAMPercentage=75`.
+  - `curl` is installed only for the healthcheck, because the JRE image doesn't include it (checked).
+- `apps/core-api/.dockerignore`: excludes `target/` and IDE files.
+
+**Modified**
+
+- `infra/docker-compose.yml`
+  - New `core-api` service in profile `worker`.
+    - Env: `POSTGRES_*`/`REDIS_*` point at the Compose services, using container ports. `SERVER_PORT=8080` is fixed inside the container. Outbox settings come from env with the same defaults as before.
+    - Host port: `${CORE_API_PORT:-8080}`.
+    - `depends_on`: postgres and redis, both `service_healthy`.
+    - Healthcheck: `curl -fsS http://localhost:8080/actuator/health`, interval 10s, timeout 5s, retries 5, start_period 60s.
+    - `restart: unless-stopped`, `stop_grace_period: 30s`.
+  - `ai-agent-worker`: adds `depends_on core-api: service_healthy`. Its own readiness gate (table `investigations`) is kept as the second check.
+- `infra/.env.example`: adds `CORE_API_PORT=8080`.
+- `README.md`
+  - "Run locally": full-stack command and startup order; the infrastructure-only option is kept.
+  - Warns about the port-8080 conflict and adds `CORE_API_PORT` to the env table.
+  - The investigation note now describes the Compose ordering instead of "core-api must run once".
+  - The logs command now includes core-api.
+- `docs/architecture.md`: Compose profile and startup order; the ownership note is updated.
+- `apps/ai-agent-worker/README.md`: Compose usage and readiness note.
+
+Not changed: Java/Python source, the API contract, outbox and investigation logic, migrations, tests, `graphify-out/`, and `work/next-steps.md` (Codex's file).
+
+### Validation
+
+| # | Command / check | Result |
+|---|---|---|
+| 1 | `docker compose -f infra/docker-compose.yml config -q` | OK; `config --services` → `postgres redis` (default unchanged) |
+| 1b | `... --profile worker config -q` / `--services` | OK → `postgres redis core-api ai-agent-worker` |
+| 2 | `... --profile worker build` | Both images built |
+| 3 | `... --profile worker up -d --wait` | rc 0 in 42 s; all 4 services `healthy` |
+| 4 | `GET /actuator/health` | `200 {"status":"UP","groups":["liveness","readiness"]}` |
+| 5 | `POST /api/v1/incidents` (payments, MEDIUM, "p99 latency high") | 201, id `23414575-bce2-43f5-aca1-3aff789fdc51` |
+| 6 | `GET /api/v1/incidents/{id}/investigation` | 200 after ~0.5 s: `COMPLETED`, `P3`, `latency`, `deterministic-placeholder-v1`; unknown id returns 404 "Incident not found" |
+| 7 | `cd apps/core-api && mvn -B test` | **33/33 passed**, BUILD SUCCESS |
+| 8 | `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **71/71 passed** |
+
+### Fresh-startup proof (empty volumes, no manual core-api)
+
+To avoid deleting the existing `incident-platform` data volumes, I started a separate throwaway Compose
+project: `-p incident-platform-fresh`, host ports 55432/56379/58080 via `POSTGRES_PORT`/`REDIS_PORT`/`CORE_API_PORT`.
+
+- Before the start, the project had no volumes. `up -d --wait` returned with all 4 services healthy in 70 s.
+- `flyway_schema_history`: `1 create incidents`, `2 create outbox events`, `3 create investigations`, all `success = t`.
+- core-api log: "Migrating schema … 1 / 2 / 3", then "Successfully applied 3 migrations … now at version v3", then "Started CoreApiApplication in 35 s".
+- Order: core-api container started 02:34:19; the worker started 02:35:05, after core-api was healthy. The worker logged "dependencies ready (redis, postgresql)" with no "unavailable" attempts.
+- `/actuator/health` UP. POST CRITICAL incident `0400aae6-…` → GET investigation 200 after ~0.5 s (`P1`, `availability`).
+- Cleanup: `down -v` for **that throwaway project only**, plus its two images removed. The main project was not touched.
+
+On the main (existing) stack, Flyway logged "Successfully validated 3 migrations … Schema is up to date".
+
+**Graceful stop:** `docker stop core-api` took 2 s, exit code 143 (SIGTERM) after Spring closed JPA and Hikari. `up -d --wait` brought it back to healthy.
+
+### Decisions
+
+- **core-api is in profile `worker`, not the default.** This keeps the default `up` = postgres + redis, so the IDE/Maven workflow on host port 8080 still works.
+- **core-api also waits for Redis to be healthy**, because `/actuator/health` includes the Redis indicator and would otherwise report 503 during startup.
+- **Healthcheck on `/actuator/health`**, as required. Consequence: if Redis goes down, core-api turns unhealthy even though it keeps accepting incidents (backlog item 4, health semantics). The worker's `depends_on` only gates startup, so a running worker is not affected.
+- **Tests are not run in the image build** (Testcontainers needs Docker). `mvn -B test` stays a separate step.
+- `start_period: 60s`: cold startup was 35 s on Docker Desktop.
+
+### Blockers
+
+None.
+- Docker Desktop was not running at the start. I started it (`Docker Desktop.exe`).
+- After that restart, the main stack's postgres and redis had been stopped since the last Docker shutdown, and the worker showed unhealthy. `up --wait` fixed this.
+
+### Follow-ups
+
+- Health semantics (backlog item 4). The core-api healthcheck could use `/actuator/health/readiness`, or the Redis indicator could leave readiness, if Redis outages should not mark the container unhealthy.
+- Any `pom.xml` change re-downloads all Maven dependencies in the image build. A BuildKit cache mount (`--mount=type=cache,target=/root/.m2`) would avoid that.
+
+---
+
+
+## Task 004: Durable investigation storage in PostgreSQL
+
+Date: 2026-12-07 · Scope: `work/claude-task-004.md` · Status: **Done. Compose OK, Java 33/33, Python 71/71, Docker smoke test passed. No commit.**
+
+Flow now implemented end to end:
+
+```text
+Incident API → PostgreSQL outbox → Redis Stream → Python worker → PostgreSQL investigation → GET investigation
+```
+
+Review note: the repository still has no commits, so `git diff` is empty and everything is untracked.
+
+### Requirements → implementation
+
+| # | Requirement | Where / how | Verified by |
+|---|---|---|---|
+| 1 | Flyway V3 `investigations` table | `V3__create_investigations.sql` | `InvestigationIntegrationTest` (constraints), `test_persistence.py` (applies V1..V3), smoke test (Flyway history V1–V3 success) |
+| 2 | Worker saves result before XACK | `redis_consumer.StreamConsumer.handle`: `repository.save()` commits, then `XACK` | `test_completed_investigation_is_saved_before_ack` (checks pending list inside the save hook) |
+| 3 | Idempotency by `event_id`, DB is source of truth | `UNIQUE(event_id)` + `INSERT … ON CONFLICT DO NOTHING RETURNING id`; pre-check `exists_for_event` | consumer duplicate tests, `test_duplicate_event_id_does_not_create_a_second_investigation`, smoke test (re-added event → 1 row) |
+| 4 | DB failure leaves event pending | `DatabaseUnavailableError` → no XACK, lock released, backoff + readiness re-check | `test_database_failure_leaves_entry_pending_and_releases_lock`, `test_entry_pending_after_database_failure_is_stored_once_database_is_back`, smoke test (PostgreSQL stopped) |
+| 5 | Worker PostgreSQL health/readiness | `check_ready()` (Redis ping + group, PostgreSQL + `to_regclass('public.investigations')`); `python -m agent_worker.health`; Compose healthcheck | `test_check_ready_*`, smoke test (`up --wait` healthy) |
+| 6 | `GET /api/v1/incidents/{id}/investigation` read-only, 200/404 problem detail | `investigation` package in core-api (`@Immutable` entity, `Repository` without writes) | `InvestigationControllerTest` (4), `InvestigationIntegrationTest` (9), smoke test |
+| 7 | Compose, README, architecture docs | `infra/docker-compose.yml`, `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md` | `config -q` OK |
+| 8 | Processor stays deterministic placeholder | unchanged `processor.py`; `processor_version = deterministic-placeholder-v1`, `root_cause`/`confidence` NULL | `test_processor.py`, smoke test response |
+
+### Migration V3 (`apps/core-api/src/main/resources/db/migration/V3__create_investigations.sql`)
+
+Table `investigations`: `id` UUID PK, `incident_id` UUID NOT NULL (FK → `incidents(id)`, UNIQUE),
+`event_id` UUID NOT NULL (UNIQUE), `status` VARCHAR(20) (CHECK `COMPLETED`/`FAILED`), `summary` TEXT NOT NULL,
+`root_cause` TEXT NULL, `confidence` NUMERIC(4,3) NULL (CHECK 0–1), `recommended_actions` JSONB NOT NULL
+DEFAULT `'[]'` (CHECK is array), `priority` VARCHAR(10), `category` VARCHAR(50), `processor_version`
+VARCHAR(100) NOT NULL, `created_at`/`updated_at` TIMESTAMPTZ DEFAULT `now()` (CHECK `updated_at >= created_at`).
+The unique constraints double as the lookup indexes. Purely additive; V1/V2 untouched.
+
+### Files
+
+**Created**
+
+- `apps/core-api/src/main/resources/db/migration/V3__create_investigations.sql`
+- `apps/core-api/src/main/java/com/incidentplatform/core/investigation/` — `Investigation.java`, `InvestigationStatus.java`, `InvestigationRepository.java`, `InvestigationService.java`, `InvestigationResponse.java`, `InvestigationController.java`, `InvestigationNotFoundException.java`
+- `apps/core-api/src/test/java/com/incidentplatform/core/investigation/` — `InvestigationControllerTest.java`, `InvestigationIntegrationTest.java`
+- `apps/ai-agent-worker/src/agent_worker/persistence.py` — repository protocol, `PostgresInvestigationRepository`, `build_pool`, error types
+- `apps/ai-agent-worker/src/agent_worker/health.py` — CLI readiness check (Compose healthcheck)
+- `apps/ai-agent-worker/tests/test_persistence.py` — Testcontainers PostgreSQL with core-api's Flyway scripts
+
+**Modified**
+
+- `apps/ai-agent-worker/src/agent_worker/config.py` — `POSTGRES_*`, `POSTGRES_CONNECT_TIMEOUT_S`, `RECONNECT_*` (old `REDIS_RECONNECT_*` accepted as fallback); `PROCESSED_TTL_SECONDS` removed
+- `apps/ai-agent-worker/src/agent_worker/redis_consumer.py` — save-before-ack, DB-backed idempotency, PostgreSQL outages as retryable dependency failures, readiness gate; Redis processed marker removed
+- `apps/ai-agent-worker/src/agent_worker/main.py` — builds the pool/repository, closes them on shutdown
+- `apps/ai-agent-worker/pyproject.toml` — `psycopg[binary,pool]>=3.2`; dev `testcontainers>=4.8`
+- `apps/ai-agent-worker/tests/conftest.py` — `FakeInvestigationRepository`
+- `apps/ai-agent-worker/tests/test_redis_consumer.py` — rewritten for the new flow (26 tests)
+- `apps/ai-agent-worker/README.md`, `README.md`, `docs/architecture.md`
+- `infra/docker-compose.yml` — worker: `POSTGRES_*` env, `depends_on` postgres healthy, healthcheck `python -m agent_worker.health`
+
+Not changed: `IncidentController`, outbox code, V1/V2 migrations, Redis consumer-group/outbox behavior, `graphify-out/`.
+
+### Commands and test results
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml --profile worker config -q` | OK |
+| `docker compose -f infra/docker-compose.yml config -q` / `config --services` | OK; default services still only `postgres`, `redis` |
+| `cd apps/core-api && mvn -B test` | **33/33 passed**, BUILD SUCCESS (20 existing + 4 `InvestigationControllerTest` + 9 `InvestigationIntegrationTest`) |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **71/71 passed** (models 24, processor 13, consumer 26, persistence 8 with Testcontainers) |
+| Scope grep (litellm/openai/anthropic/hermes/guardrails/kafka/mongo/debezium) in apps + infra | no matches |
+
+### Smoke test (Docker, Compose stack + core-api jar)
+
+1. core-api started; `flyway_schema_history` shows V1, V2, V3 successful. Worker image rebuilt; `--profile worker up --wait` → worker healthy.
+2. **Full flow**: POST incident `06c7798d-147e-427d-a4ca-3b868e2734cd` → GET investigation **200** within ~100 ms: `COMPLETED`, `P1`, `latency`, `processorVersion` `deterministic-placeholder-v1`, `rootCause`/`confidence` null.
+3. **Unknown incident** → 404 `Incident not found`.
+4. **Worker stopped**: POST incident `d336ef4a-…` → GET 404 `Investigation not found`; worker started → GET 200 within ~2 s.
+5. **PostgreSQL stopped** while an event was re-added to the stream: entry stayed pending (1); worker logged `postgresql unavailable (attempt 1/10)`, then `dependencies ready` / `restored`; entry reclaimed after ~30 s and stored; GET for incident `ba507fb6-…` → 200.
+6. **Duplicate event** re-added: log `duplicate event acknowledged, investigation already stored`; row count for event `66899551-…` stayed 1.
+7. Final state: 3 investigations, 11 incidents, pending 0, worker healthy with 0 restarts. core-api stopped; Compose containers left running (started by the user).
+
+Smoke-test note: one of my ad-hoc shell queries used an ambiguous `created_at`, which re-added the first stored event instead of the intended one; the scenario was verified against that incident (`ba507fb6-…`). Harness mistake only, no product issue.
+
+### Decisions
+
+- **PostgreSQL is the source of truth for idempotency.** `ON CONFLICT DO NOTHING` (no target) covers both unique constraints; "no row inserted" = duplicate → XACK. The Redis `agent-worker:processed:*` marker and its TTL were removed; the Redis lock is kept only to avoid concurrent duplicate work.
+- **Commit before XACK.** A crash between them leaves the entry pending; the retry sees the row and just acks.
+- **DB outage = retryable dependency failure** (same backoff/attempt budget as Redis, then exit 1 for Docker restart); readiness re-checked before polling again.
+- **FK violation (incident missing) → dead-letter**, other `IntegrityError`/`DataError` too: retrying cannot fix them.
+- **`UNIQUE(incident_id)`**: one investigation per incident (one `incident.created` per incident). `FAILED` status is in the schema but reserved; the worker writes only `COMPLETED`.
+- Extra columns `priority` and `category` keep the placeholder output explicit instead of hiding it in JSON.
+- **Read-only API**: `@Immutable` entity + Spring Data `Repository` with only `findByIncidentId`; separate `InvestigationController` so `IncidentController` is unchanged. 404 titles differ ("Investigation not found" vs "Incident not found") so clients can tell "not yet" from "unknown".
+- **Flyway stays owned by core-api.** The worker never creates schema; its readiness waits for table `investigations`.
+- psycopg 3 pool: `min_size=1`, `max_size=2`, opened without waiting, connection check on checkout, timeout = `POSTGRES_CONNECT_TIMEOUT_S`.
+- Reconnect env names generalized to `RECONNECT_*` (old `REDIS_RECONNECT_*` still read).
+
+### Blockers
+
+None.
+
+### Follow-ups
+
+- Backfill: the 8 incidents created before V3 have no investigation (their events were acked by the Task 003 worker).
+- Max delivery count → write `FAILED` investigation or dead-letter after N attempts.
+- Add core-api to Compose so migrations run without a manual start (worker stays unhealthy until V3 exists).
+- CI pipeline running both test suites.
+- Still open from earlier tasks: `/actuator/health` returns 503 while Redis is down; field-level validation error details; Maven wrapper.
+- `apps/core-api/target/` was recreated by `mvn test` (build output, not source).
+
+---
+
+
+## Task 003: Python worker consuming `incident.created`
+
+Date: 2026-12-07 · Scope: `work/claude-task-003.md` · Status: **Done. Compose OK, Java 20/20, Python 57/57. No commit.**
+
+Review note: the repository still has no commits, so `git diff` is empty and everything is untracked.
+New in this task: `apps/ai-agent-worker/` (all files) plus the modified files listed below.
+
+### Required behavior → implementation
+
+| # | Requirement | Where / how | Verified by |
+|---|---|---|---|
+| 1 | Redis via `REDIS_HOST`/`REDIS_PORT` | `config.Settings.from_env`, `main.build_client` | e2e (container uses `REDIS_HOST=redis`) |
+| 2 | Stream `incident.created` | `Settings.stream_key` | tests, e2e |
+| 3 | Consumer group `incident-investigators` | `StreamConsumer.ensure_group` (`XGROUP CREATE … 0 MKSTREAM`, BUSYGROUP tolerated) | `test_ensure_group_is_idempotent_and_starts_from_beginning`, e2e `XINFO GROUPS` |
+| 4 | Configurable consumer name | `CONSUMER_NAME` (default `<hostname>-<pid>`) | e2e log `consumer=e6a78fdaefb5-1` |
+| 5 | Envelope parse + validation | `models.parse_stream_entry` / `to_incident_created` (pydantic v2) | `test_models.py` (24 tests) |
+| 6 | Unsupported types without crashing | `UnsupportedEventTypeError` → dead-letter + XACK, loop continues | `test_unsupported_event_type_is_dead_lettered_and_worker_continues`, e2e |
+| 7 | Deterministic placeholder processor | `processor.PlaceholderInvestigationProcessor` (`ai_generated: false`) | `test_processor.py` (13 tests) |
+| 8 | Idempotency by `eventId` | `agent-worker:processed:{eventId}` + `agent-worker:lock:{eventId}` | 4 tests + e2e real duplicate |
+| 9 | Ack only after success | `SET processed` + `XACK` + `DEL lock` in one MULTI/EXEC | `test_successful_processing_stores_result_and_acknowledges` |
+| 10 | Pending on failure | Exception → no XACK, lock released; `XAUTOCLAIM` retries | `test_failed_processing_leaves_entry_pending_without_result`, `test_failed_entry_is_reclaimed_and_retried_until_success`, `test_pending_entry_of_a_dead_consumer_is_taken_over` |
+| 11 | Connection loss: bounded backoff, clear logs | `StreamConsumer.run`: 1→2→4…≤30 s, 10 attempts, then exit 1 | 4 tests + e2e 20 s outage |
+| 12 | Graceful SIGINT/SIGTERM | `main.install_signal_handlers` + `threading.Event`; interruptible backoff | 3 tests + e2e `docker stop`: 1 s, exit code 0 |
+
+### Files
+
+**Created: `apps/ai-agent-worker/`**
+
+| File | Purpose |
+|---|---|
+| `pyproject.toml` | hatchling; deps `redis>=5.2`, `pydantic>=2.10`; dev `pytest`, `fakeredis`; pytest `pythonpath=src` |
+| `README.md` | Consumption flow, idempotency, configuration table, run/test |
+| `Dockerfile`, `.dockerignore` | `python:3.14-slim`, non-root user, exec-form CMD (PID 1 receives SIGTERM) |
+| `src/agent_worker/__init__.py` | Package version |
+| `src/agent_worker/config.py` | Frozen `Settings` from env, validated |
+| `src/agent_worker/models.py` | Envelope + `incident.created` payload models, `InvalidEventError` / `UnsupportedEventTypeError` |
+| `src/agent_worker/processor.py` | `InvestigationResult`, `InvestigationProcessor` protocol, placeholder rules |
+| `src/agent_worker/redis_consumer.py` | `StreamConsumer`: group setup, poll (XAUTOCLAIM + XREADGROUP), handle, dead-letter, reconnect loop |
+| `src/agent_worker/main.py` | `build_client`, signal handlers, `main()` (exit 0 on graceful stop, 1 when Redis stays unreachable) |
+| `tests/conftest.py` | Event builders using the exact core-api entry shape (extra helper file, not in the required list) |
+| `tests/test_models.py`, `tests/test_processor.py`, `tests/test_redis_consumer.py` | 24 + 13 + 20 tests |
+
+**Modified**
+
+| File | Change |
+|---|---|
+| `infra/docker-compose.yml` | + `ai-agent-worker` service under **profile `worker`** (build `../apps/ai-agent-worker`, `REDIS_HOST=redis`, depends on healthy redis, `restart: unless-stopped`, `stop_grace_period: 15s`). postgres/redis unchanged; `docker compose config --services` without the profile still lists only `postgres redis` |
+| `.gitignore` | + `.venv/`, `__pycache__/`, `.pytest_cache/`, `*.egg-info/` |
+| `README.md` | Layout, Python prerequisite, "Python worker (consumer)" section, test commands |
+| `docs/architecture.md` | Flow diagram + component table extended; new "Event consumption (Python worker)" section (outcome table, idempotency rule, resilience, placeholder note); roadmap updated |
+| `work/claude-report.md` | This section |
+
+**Not modified:** all Java source, SQL migrations, `pom.xml`, Java tests, `graphify-out/`. A
+modification-time check under `apps/core-api/src` since the task file was created lists no files.
+
+**Generated, gitignored:** `apps/ai-agent-worker/.venv/`, `__pycache__/`, `.pytest_cache/`, local
+image `incident-platform-ai-agent-worker`.
+
+### Commands
+
+```text
+python -m venv apps/ai-agent-worker/.venv ; .venv/Scripts/python -m pip install -e ".[dev]"
+    -> redis 8.2.0, pydantic 2.14.4, fakeredis 2.41.0, pytest 9.2.0 (Python 3.14.7)
+python -m pytest                                    (several runs while developing; see below)
+docker compose -f infra/docker-compose.yml config -q
+docker compose -f infra/docker-compose.yml config --services            -> postgres redis
+docker compose -f infra/docker-compose.yml --profile worker config --services -> + ai-agent-worker
+cd apps/core-api && mvn -B test
+docker compose -f infra/docker-compose.yml --profile worker build / up -d --wait   (e2e)
+java -jar apps/core-api/target/core-api-0.1.0-SNAPSHOT.jar ; curl POST /api/v1/incidents
+redis-cli XINFO GROUPS / XPENDING / --scan agent-worker:processed:* / XLEN incident.created.dead-letter
+docker compose ... stop redis / start redis ; docker compose ... stop ai-agent-worker
+Stop-Process <core-api pid> ; docker compose -f infra/docker-compose.yml --profile worker stop
+```
+
+### Test results (final run)
+
+```text
+docker compose -f infra/docker-compose.yml config -q   -> OK
+cd apps/core-api && mvn -B test                         -> Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, BUILD SUCCESS
+cd apps/ai-agent-worker && python -m pytest             -> 57 passed (test_models 24, test_processor 13, test_redis_consumer 20)
+```
+
+Required test coverage:
+
+| Required | Tests |
+|---|---|
+| Envelope validation | `test_models.py`: each of the 6 fields required, bad UUID / timezone-less time / empty type / non-object payload, malformed JSON, stream field vs envelope mismatch, payload rules |
+| Deterministic placeholder | `test_same_event_always_gives_identical_result`, priority and category tables, `ai_generated is False` |
+| Duplicate `eventId` not processed twice | `test_duplicate_event_id_is_processed_once_and_both_entries_acknowledged`, `test_duplicate_arriving_later_is_not_processed_again`, `test_event_locked_by_another_consumer_stays_pending` |
+| Success acknowledges | `test_successful_processing_stores_result_and_acknowledges` |
+| Failure does not acknowledge | `test_failed_processing_leaves_entry_pending_without_result`, `test_failed_entry_is_reclaimed_and_retried_until_success` |
+| Unsupported types handled safely | `test_unsupported_event_type_is_dead_lettered_and_worker_continues`, `test_invalid_entry_is_dead_lettered_not_retried` (3 cases) |
+
+Test double: `fakeredis` (in-memory, supports streams, consumer groups, XAUTOCLAIM, MULTI). No
+running stack is needed for unit tests.
+
+**End-to-end against real Redis 8 + core-api** (needed because fakeredis can differ from real Redis):
+
+| Scenario | Observed |
+|---|---|
+| Start with existing stream | Group created at `0`; the 2 events from Task 002 smoke tests processed |
+| 2 new incidents via POST | Processed within about 1 s; `pending 0`, `lag 0` |
+| Real duplicate (same entry re-added) | `duplicate event acknowledged without processing`; processed-key count unchanged |
+| Unsupported `incident.resolved` | Dead-lettered, worker continued |
+| Redis stopped for 20 s | `attempt 1/10 … 4/10` with 1/2/4/8 s backoff, then `restored after 4 failed attempt(s)`; next event processed; container restarts = 0 |
+| `docker stop` (SIGTERM) | `received SIGTERM … worker stopped`; took 1 s; exit code 0 |
+
+### Event-consumer decisions (for Codex review)
+
+1. **Idempotency store = Redis**, because PostgreSQL is out of scope for this task. The
+   `processed:{eventId}` key holds the result and is the marker; the de-duplication window is its TTL
+   (7 days). A copy arriving later than that would be processed again.
+2. **Result + XACK in one MULTI/EXEC.** If the worker crashes before EXEC, nothing is stored and the
+   entry stays pending, so it is retried. If it crashes after EXEC, both are done. No state exists
+   where an entry is acknowledged but has no result.
+3. **Per-`eventId` lock** (`SET NX PX 60s`) for concurrent copies of the same event. Limit: if
+   processing ever takes longer than `LOCK_TTL_MS`, a second consumer could process the same event.
+   The placeholder takes milliseconds; revisit when real AI processing exists.
+4. **Retry via `XAUTOCLAIM`** (idle ≥ 30 s) instead of re-reading only the consumer's own pending
+   list. This also recovers entries from crashed consumers. **No maximum delivery count** yet: an
+   event that always fails is retried forever every 30 s (logged each time). Follow-up below.
+5. **Invalid and unsupported events → dead-letter stream + XACK** (atomic). Retrying them cannot
+   succeed, and leaving them pending would loop forever. The dead-letter stream is capped at about
+   10 000 entries (`MAXLEN ~`).
+6. **Group starts at stream ID `0`** so no event published before the first worker is missed.
+7. **redis-py built-in retry turned off** (`Retry(NoBackoff(), 0)`). This was found in the e2e test:
+   redis-py 8 silently retries 10 times by default, so a Redis outage produced **no log line at all**.
+   With the library retry off, the worker loop owns reconnects: bounded (10 attempts, then exit 1 and
+   Docker restart), capped exponential backoff, a WARN per attempt and an INFO on recovery.
+8. **Shutdown latency is bounded by `BLOCK_MS`** (2 s): SIGTERM sets a flag, the current entry
+   finishes, the blocked XREADGROUP returns, and the loop exits. `stop_grace_period: 15s` leaves
+   headroom.
+9. **Validation is strict on the contract and lenient on extras**: unknown fields are ignored (so the
+   producer can evolve); the `eventId`/`eventType` stream fields must match the envelope;
+   `occurredAt` must include a timezone; `payload.incidentId` must equal `aggregateId`.
+10. **Compose service behind profile `worker`**, so `docker compose up` behaves exactly as before
+    (postgres + redis only). The container's consumer name defaults to its hostname, which is unique
+    per container.
+11. **Placeholder category rule**: the title is checked before the alert name. This was found in the
+    e2e test: "p99 above SLO" with alertname `HighErrorRate` was classified as `error-rate`. Fixed,
+    with a regression test.
+12. **Python 3.14** (installed version) for local use and the image; `requires-python >=3.12`.
+
+### Blockers
+
+None open. Issues found and fixed during the task:
+
+1. The first pytest run had 54/55 passing: a test asserted an INFO log, but `caplog` only records
+   WARNING by default. Fixed in the test.
+2. The e2e test revealed hidden redis-py retries (decision 7) and the category ordering bug
+   (decision 11). Both fixed and covered by tests.
+3. The first e2e duplicate attempt was invalid: my shell parsing of the `XREVRANGE` output produced
+   broken JSON. The worker correctly dead-lettered it. The test was repeated by re-adding a real entry
+   through redis-py, and the duplicate was handled correctly.
+
+Side effects of the e2e runs (local data only): the `incident.created.dead-letter` stream holds 2
+entries (the broken-JSON test and the `incident.resolved` test), and Redis holds about 8
+`agent-worker:processed:*` keys (7-day TTL). The Compose services are stopped (volumes kept).
+
+### Follow-ups (suggested)
+
+1. Maximum delivery count (check `XPENDING`'s delivery counter) → dead-letter for poison messages.
+2. Remove dead consumers from the group (`XGROUP DELCONSUMER`) when they have no pending entries.
+3. Metrics: consumer lag, pending count, dead-letter count, processing outcomes.
+4. Durable investigation storage (PostgreSQL) once in scope; then the idempotency marker can move
+   there too.
+5. Worker CI job (`pip install -e .[dev]` + `pytest`), and possibly one Testcontainers-Redis
+   integration test in Python to cover real-Redis behavior in CI.
+6. Still open from Task 002: overall `/actuator/health` = 503 while Redis is down.
+
+---
+
+## Task 002.1: architecture documentation sync
+
+Date: 2026-12-07 · Scope: `work/claude-task-0021.md` · Status: **Done. Documentation only; no commit.**
+
+**Change:** rewrote `docs/architecture.md` to describe what Task 002 actually implemented:
+
+- Current flow diagram: HTTP → Core API → one PostgreSQL transaction (`incidents` + `outbox_events`)
+  → Redis Streams publisher → `incident.created`.
+- PostgreSQL holds incidents and the transactional outbox; incident and outbox row are written in one
+  transaction, and the request path does not call Redis.
+- Publisher: `FOR UPDATE SKIP LOCKED`, `XADD incident.created`; a row is marked published only after
+  Redis returns the entry ID.
+- Failure/retry: a failed row stays unpublished, `attempts`/`last_error` are committed, the run stops
+  to preserve order, and the next run retries. Known limits are listed (no backoff, no max attempts,
+  no dead-letter).
+- Delivery is at-least-once; consumers must de-duplicate by `eventId`.
+- Event contract: the stream entry fields (`eventId`, `eventType`, `event`), an envelope table
+  (`eventId`, `eventType`, `occurredAt`, `aggregateType`, `aggregateId`, `payload`), the
+  `incident.created` payload fields, and a JSON example.
+- Roadmap: Python worker is the next slice (not implemented; consumer group, `XACK` after processing,
+  idempotent on `eventId`). MongoDB, Debezium, Kafka, LiteLLM, Guardrails, AI logic, and GitHub
+  automation remain deferred.
+- The existing endpoint and data sections are kept (renamed from "Initial …"), and the data section
+  gained the outbox table.
+
+**Not changed:** Java, SQL, Maven, Docker Compose, tests, `graphify-out/`, and all other files. A
+modification-time check since the task file was created lists only `docs/architecture.md` (before
+this report was edited). No duplicate architecture file exists.
+
+**Validation:**
+
+```text
+Test-Path docs/architecture.md  -> True
+Test-Path architecture.md       -> False
+git status --short --branch     -> ## No commits yet on master
+                                   ?? .gitignore ?? AGENTS.md ?? CLAUDE.md ?? README.md
+                                   ?? apps/ ?? docs/ ?? infra/ ?? work/
+git rev-list --all --count      -> 0 (no commit)
+```
+
+`mvn test` was not re-run because no code changed; the last result (Task 002) is 20/20 passing.
+
+**Note for Codex:** decision 11 below (overall `/actuator/health` = 503 while Redis is down) is still
+open and is not described as intended behavior in `docs/architecture.md`.
+
+---
+
+## Task 002: documentation cleanup + transactional outbox to Redis Streams
+
+Date: 2026-12-07
+Scope: `work/claude-task-002.md`
+Status: **Done. `docker compose config -q` OK, `mvn -B test` 20/20 pass. No commit created.**
+
+## How to review
+
+The repository still has **no commits**, so `git diff` is empty and every file is untracked. Use
+`git status --short --untracked-files=all` and read the files listed in section 2. Claude did not stage
+anything.
+
+## 1. Objective and result
+
+| Requirement (`claude-task-002.md`) | Result |
+|---|---|
+| A. `docs/architecture.md` canonical, README references it | Done |
+| A. Compare both architecture files, keep complete content | Done. Content identical; the root file differed only in CRLF line endings and a missing final newline |
+| A. Remove root `architecture.md` after confirming | Done (single file `rm`) |
+| A. Do not modify `graphify-out/` | Not touched |
+| B1. Redis in Compose with healthcheck + persistent volume | `redis:8-alpine`, `redis-cli ping`, volume `redis-data`, AOF on |
+| B2. Redis dependency | `spring-boot-starter-data-redis` |
+| B3. `V2__create_outbox_events.sql` | Done |
+| B4. Outbox row in the same transaction as the incident | `IncidentService.create` (`@Transactional`) → `OutboxEventRecorder.record` (`Propagation.MANDATORY`) |
+| B5. Publisher reads unpublished rows and publishes to Redis Streams | `OutboxPublisher` + `OutboxPublishScheduler` → `XADD incident.created` |
+| B6. Mark published only after Redis acknowledges | `published_at`/`stream_message_id` set only after XADD returns an entry id |
+| B7. Retry-safe, no loss when Redis is down | Row stays unpublished, `attempts`/`last_error` committed, retried on the next poll; checked live (section 4) |
+| B8. JSON payload with `eventId`, `eventType`, `occurredAt`, `aggregateId`, `payload` | Yes, plus `aggregateType` |
+| Tests for the 4 listed cases | Yes (section 4) |
+| README updated with Redis + event flow | Yes |
+| Existing API behavior and tests preserved | Yes. All 10 original tests still pass; only their setup changed (see 2.2) |
+
+## 2. Files changed
+
+### 2.1 Created
+
+| File | Purpose |
+|---|---|
+| `apps/core-api/src/main/resources/db/migration/V2__create_outbox_events.sql` | `outbox_events` table, partial index on unpublished rows, CHECK so that `published_at` and `stream_message_id` are set together |
+| `apps/core-api/src/main/java/com/incidentplatform/core/outbox/EventEnvelope.java` | Event envelope record (`eventId`, `eventType`, `occurredAt`, `aggregateType`, `aggregateId`, `payload`) |
+| `.../outbox/OutboxEvent.java` | JPA entity; `markPublished`, `recordFailedAttempt` (error truncated to 1000 chars) |
+| `.../outbox/OutboxEventRepository.java` | `lockNextUnpublished(limit)`: native `FOR UPDATE SKIP LOCKED` |
+| `.../outbox/OutboxEventRecorder.java` | Serializes the envelope (Jackson 3 `JsonMapper`) and saves it; `@Transactional(MANDATORY)` |
+| `.../outbox/EventStreamPublisher.java` | Broker port: `publish(streamKey, fields) -> entry id` |
+| `.../outbox/RedisStreamPublisher.java` | Redis adapter (`StringRedisTemplate.opsForStream().add`) |
+| `.../outbox/OutboxPublisher.java` | One transactional batch: publish in order, stop at the first failure |
+| `.../outbox/OutboxPublishScheduler.java` | `@Scheduled` poller; `@ConditionalOnProperty incident-platform.outbox.publisher.enabled` |
+| `.../incident/IncidentEvents.java` | `incident.created` factory + `IncidentCreatedPayload` record (event schema separate from the HTTP DTO) |
+| `apps/core-api/src/test/java/com/incidentplatform/core/TestcontainersConfiguration.java` | Shared PostgreSQL 17 + Redis 8 containers via `@ServiceConnection` |
+| `apps/core-api/src/test/resources/application-test.yml` | `test` profile: scheduled publisher off |
+| `.../test/.../outbox/OutboxEventRecorderTest.java` | Unit: event payload shape |
+| `.../test/.../outbox/OutboxPublisherTest.java` | Unit: success, failure, retry, error truncation |
+| `.../test/.../outbox/OutboxIntegrationTest.java` | Integration: incident + outbox row together; publish to real Redis |
+| `.../test/.../outbox/OutboxFailureIntegrationTest.java` | Integration: rollback atomicity; broker failure then retry |
+
+### 2.2 Modified
+
+| File | Change |
+|---|---|
+| `apps/core-api/pom.xml` | + `spring-boot-starter-data-redis` |
+| `apps/core-api/src/main/resources/application.yml` | + `spring.data.redis` (env `REDIS_HOST`/`REDIS_PORT`, 2 s timeouts), + `incident-platform.outbox.publisher.*` |
+| `.../incident/IncidentService.java` | Injects `OutboxEventRecorder`; `create` records `incident.created` in the same transaction |
+| `infra/docker-compose.yml` | + `redis` service (healthcheck, AOF, `redis-data` volume) |
+| `infra/.env.example` | + `REDIS_HOST`, `REDIS_PORT`, `OUTBOX_*` |
+| `README.md` | Links `docs/architecture.md`; Redis service, env table, event flow, stream format |
+| `.../test/.../IncidentApiIntegrationTest.java` | Setup only: uses the shared `TestcontainersConfiguration` + `test` profile instead of its own PostgreSQL field. Assertions unchanged |
+| `.../test/.../incident/IncidentServiceTest.java` | Constructor gets a mock recorder; + 1 test that `incident.created` is recorded for the saved incident. Existing assertions unchanged |
+| `work/claude-report.md` | Replaced by this report |
+
+### 2.3 Removed
+
+- `architecture.md` (project root): duplicate of `docs/architecture.md` (same content, CRLF only).
+
+### 2.4 Not modified
+
+`AGENTS.md`, `CLAUDE.md`, `docs/architecture.md`, `work/claude-task*.md`, `work/claude-cleanup-task.md`,
+`graphify-out/`, `.github/`.
+
+## 3. Commands executed
+
+```text
+diff architecture.md docs/architecture.md                       -> every line differs
+diff --strip-trailing-cr <(cat architecture.md; echo) docs/architecture.md -> identical; file: CRLF vs LF
+rm architecture.md
+
+docker compose -f infra/docker-compose.yml config -q            -> OK (exit 0)
+cd apps/core-api && mvn -B test                                 -> 1st run: 18 pass, 2 errors (test-code bug, see 5.1)
+cd apps/core-api && mvn -B test                                 -> 20/20 pass
+
+# Live end-to-end check (publisher enabled)
+docker compose -f infra/docker-compose.yml up -d --wait
+mvn -q -B -DskipTests package ; java -jar target/core-api-0.1.0-SNAPSHOT.jar
+curl POST /api/v1/incidents ; psql outbox_events ; redis-cli XLEN / XREVRANGE incident.created
+docker compose -f infra/docker-compose.yml stop redis ; curl POST ... ; psql outbox_events ; curl /actuator/health
+docker compose -f infra/docker-compose.yml start redis ; psql outbox_events ; redis-cli XLEN incident.created
+Stop-Process <core-api pid> ; docker compose -f infra/docker-compose.yml stop
+git status --short --untracked-files=all
+```
+
+## 4. Test results
+
+### 4.1 `mvn -B test` (final run)
+
+```text
+IncidentControllerTest        Tests run: 5   (unchanged)
+IncidentServiceTest           Tests run: 3   (2 existing + 1 new)
+IncidentApiIntegrationTest    Tests run: 3   (unchanged assertions)
+OutboxEventRecorderTest       Tests run: 1   (new)
+OutboxPublisherTest           Tests run: 4   (new)
+OutboxIntegrationTest         Tests run: 2   (new)
+OutboxFailureIntegrationTest  Tests run: 2   (new)
+Tests run: 20, Failures: 0, Errors: 0, Skipped: 0 -> BUILD SUCCESS
+```
+
+| Required test | Covered by |
+|---|---|
+| Incident and outbox row created together | `OutboxIntegrationTest.creatingIncidentWritesIncidentAndOutboxRowTogether` (real DB); `OutboxFailureIntegrationTest.incidentIsRolledBackWhenOutboxWriteFails` (outbox insert fails, so the incident is rolled back); `IncidentServiceTest.createRecordsIncidentCreatedEventForTheSavedIncident` |
+| Event payload shape | `OutboxEventRecorderTest.incidentCreatedEventIsStoredAsJsonEnvelope` (exact key set + values); `OutboxIntegrationTest.publisherAppendsEventToRedisStreamAndMarksRowPublished` (shape as read back from Redis) |
+| Publisher success marks row published | `OutboxPublisherTest.successfulPublishMarksRowPublishedWithStreamId`; `OutboxIntegrationTest.publisherAppendsEventToRedisStreamAndMarksRowPublished` (real Redis, entry id matches) |
+| Publisher failure leaves row unpublished for retry | `OutboxPublisherTest.failedPublishLeavesRowUnpublishedAndStopsBatchForRetry`, `retryAfterFailurePublishesTheSameRow`; `OutboxFailureIntegrationTest.brokerFailureKeepsRowUnpublishedAndCommitsAttemptThenRetrySucceeds` (proves the failed attempt is **committed**, not rolled back) |
+
+### 4.2 Live end-to-end check (real Compose stack, publisher on, PT1S)
+
+| Step | Observed |
+|---|---|
+| Redis up, POST | 201; within about 3 s the row was `published=t, attempts=0`, stream id `1796634431732-0`; `XLEN incident.created` = 1; entry contains the `eventId`, `eventType` and `event` JSON |
+| Redis stopped, POST | **201 still returned**; row `published=f`, `attempts=2`, `last_error="QueryTimeoutException: Redis command timed out"`; `/actuator/health` = 503 |
+| Redis started again | Same row `published=t`, `attempts=5`, new stream id; `XLEN` = 2. No event lost |
+
+## 5. Blockers
+
+None open.
+
+1. **First test run: 2 errors, both test-code bugs.** Stubbing the `@MockitoSpyBean` recorder went
+   through its `@Transactional(MANDATORY)` proxy. Fixed by stubbing
+   `AopTestUtils.getUltimateTargetObject(recorder)`. The second error was the resulting Mockito
+   "unfinished stubbing" leaking into the next test. Production code was not changed for this.
+2. **One shell command was refused** by the Claude Code safety check because of a malformed helper
+   line. It deleted nothing; the same edits were redone with file-edit tools.
+3. **IDE diagnostics** ("non-project file", "package org.springframework.data.redis does not exist"):
+   the VS Code Java extension has not re-imported `apps/core-api` after the move. Maven is unaffected.
+   Fix in the IDE: "Java: Clean Java Language Server Workspace" or import `apps/core-api/pom.xml`.
+
+## 6. Architecture decisions (for Codex review)
+
+1. **Stream key = event type.** `incident.created` events go to Redis Stream `incident.created`, as in
+   the task diagram. One stream per event type; no MAXLEN trimming yet (see 7).
+2. **The envelope is serialized once, at write time, and stored as `jsonb` in `outbox_events.payload`.**
+   The publisher sends it verbatim, so it has no domain knowledge. Side effect: PostgreSQL `jsonb`
+   normalizes key order and whitespace; consumers must not rely on key order.
+3. **Stream entry = `eventId`, `eventType`, `event` (the JSON envelope).** The two flat fields let
+   consumers route and de-duplicate without parsing JSON.
+4. **`outbox_events.id` = `eventId`.** It is the de-duplication key end to end.
+5. **Atomicity**: `IncidentService.create` is `@Transactional`; `OutboxEventRecorder.record` is
+   `Propagation.MANDATORY`, so recording an event outside a transaction fails fast instead of silently
+   breaking the outbox guarantee.
+6. **Delivery is at-least-once.** If the process dies after XADD but before the DB commit, the event is
+   published again. Consumers (the future Python worker) must be idempotent on `eventId`.
+7. **The publisher transaction spans the Redis calls.** Rows are locked with `FOR UPDATE SKIP LOCKED`
+   for the whole batch, so concurrent instances never publish the same row at the same time. Cost: DB
+   row locks are held for the batch duration, bounded by the 2 s Redis command timeout because the
+   batch stops at the first failure.
+8. **Ordering**: rows are published by `(occurred_at, id)`, and the batch **stops at the first failure**,
+   so a later event is never published before an earlier failed one. Trade-off: one permanently
+   failing row would block everything after it (head-of-line blocking). There is no max-attempts
+   limit or dead-letter yet (see 7).
+9. **Retry policy**: fixed poll interval (`PT1S`), no exponential backoff. While Redis is down, every
+   poll adds 1 attempt and logs a WARN with a stack trace (`attempts` reached 5 in about 8 s during
+   the live check).
+10. **Redis timeouts set to 2 s** (`timeout`, `connect-timeout`) so a Redis outage fails fast instead of
+    blocking the publisher thread and holding DB locks.
+11. **Health**: the auto-configured Redis health indicator is part of `/actuator/health`, so the overall
+    status is **503 while Redis is down**, even though the API still accepts incidents. The
+    `liveness`/`readiness` probe groups do not include Redis by default. Codex should decide whether
+    overall health should ignore Redis (`management.health.redis.enabled=false`) or use a custom group.
+12. **Redis persistence**: AOF (`--appendonly yes`) on the `redis-data` volume, so published-but-unconsumed
+    stream entries survive a Redis restart.
+13. **Event schema separate from the API DTO** (`IncidentCreatedPayload`, not `IncidentResponse`), so the
+    API and the event contract can change independently.
+14. **Tests**: integration tests run with profile `test` (scheduler off) and call
+    `OutboxPublisher.publishPending()` directly, so they don't depend on timing. Containers are shared
+    through one `@TestConfiguration`; `OutboxFailureIntegrationTest` gets its own Spring context
+    (because of its mock beans) and therefore its own containers.
+
+### Assumptions
+
+- A single event type (`incident.created`) is enough for this slice; aggregate type `incident`.
+- `occurredAt` = the incident's `createdAt` (µs precision, UTC, ISO-8601).
+- Redis image `redis:8-alpine` (Redis 8 is AGPLv3/RSALv2/SSPLv1 licensed; Valkey would be a drop-in
+  alternative if that matters).
+
+## 7. Follow-up tasks (suggested)
+
+1. **Update `docs/architecture.md`** (Codex owns it). It still says "the next slice will add Redis
+   Streams"; it should describe the outbox flow, the envelope, and at-least-once delivery.
+2. **Max attempts + dead-letter status** for rows that keep failing, to avoid head-of-line blocking.
+3. **Exponential backoff and quieter logging** while Redis is down (log the stack trace once per outage).
+4. **Stream retention**: `XADD ... MAXLEN ~ N` or periodic `XTRIM`, plus cleanup of old published outbox rows.
+5. **Decide on Redis in overall health** (decision 11).
+6. **Metrics**: unpublished row count / oldest unpublished age, as a Micrometer gauge.
+7. **Python worker slice**: consumer group on `incident.created`, idempotent on `eventId`, `XACK`
+   after processing.
+8. Carried over from Task 001: field-level validation errors, Maven wrapper, CI with Docker,
+   core-api Dockerfile, initial commit after review.
+9. **Local Docker leftovers from Task 001** (user's call): stopped container `incident-postgres` and
+   volume `self-healingdevopsincidentresponseplatform_postgres-data`.
+
+## Previous tasks (summary)
+
+- **Task 001**: first slice (Spring Boot 4.2 / Java 25, PostgreSQL 17, Flyway V1, health, POST/GET
+  incidents, ProblemDetail errors) in `apps/core-api` + `infra/docker-compose.yml`; 10 tests.
+- **Cleanup task**: removed the stale empty `core-api/`, ran `git init` (no commit), left
+  `graphify-out/` untouched.

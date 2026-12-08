@@ -1,0 +1,289 @@
+# Self-Healing DevOps & Incident Response Platform
+
+Current slice:
+
+```text
+POST incident -> PostgreSQL (incident + outbox row, one transaction)
+              -> OutboxPublisher -> Redis Stream "incident.created"
+              -> consumer group "incident-investigators" -> Python ai-agent-worker (placeholder, no AI yet)
+              -> PostgreSQL "investigations" (INSERT, then XACK)
+              -> GET /api/v1/incidents/{id}/investigation
+```
+
+Architecture: see [`docs/architecture.md`](docs/architecture.md).
+
+## Layout
+
+```text
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V3 in src/main/resources/db/migration)
+apps/ai-agent-worker/     Python Redis Streams consumer; writes investigations to PostgreSQL (see its README)
+infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker"
+infra/.env.example        Environment variables shared by Compose and core-api
+.github/workflows/ci.yml  CI: Compose validation, Java tests, Python tests (see "CI")
+```
+
+## Prerequisites
+
+- JDK 25, Maven 3.9+
+- Python 3.12+ (for the worker)
+- Docker (for local PostgreSQL/Redis and for the Testcontainers integration tests)
+
+## Run locally
+
+Full stack in Docker (PostgreSQL, Redis, core-api, ai-agent-worker):
+
+```sh
+docker compose -f infra/docker-compose.yml --profile worker up -d --build --wait
+curl localhost:8080/actuator/health/readiness
+```
+
+Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
+applies V1..V3, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+returns once all four are healthy. No manual core-api run is needed.
+
+Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
+starts only PostgreSQL and Redis):
+
+```sh
+docker compose -f infra/docker-compose.yml up -d --wait   # PostgreSQL 17 on :5432, Redis 8 on :6379
+cd apps/core-api
+mvn spring-boot:run                                       # API on http://localhost:8080
+```
+
+Do not run both: the core-api container and a local `mvn spring-boot:run` both use host port 8080
+(change the container's with `CORE_API_PORT`).
+
+Configuration comes from environment variables, with defaults matching `infra/.env.example`:
+
+| Variable | Default | Used by |
+|----------|---------|---------|
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | `localhost`, `5432`, `incident_platform`, `incident`, `incident` | Compose, core-api, ai-agent-worker |
+| `REDIS_HOST`, `REDIS_PORT` | `localhost`, `6379` | Compose (port), core-api |
+| `SERVER_PORT` | `8080` | core-api (local run; the container always listens on 8080) |
+| `CORE_API_PORT` | `8080` | Compose: host port of the core-api container |
+| `OUTBOX_PUBLISHER_ENABLED` | `true` | core-api: turns the outbox poller on or off |
+| `OUTBOX_POLL_INTERVAL` | `PT1S` | core-api: delay between publisher runs (ISO-8601) |
+| `OUTBOX_BATCH_SIZE` | `100` | core-api: max rows per publisher run |
+| `DB_CONNECTION_TIMEOUT_MS` | `3000` | core-api: max wait for a PostgreSQL connection (Hikari); keeps requests and the readiness probe from hanging while PostgreSQL is down |
+
+To override them for Compose, copy `infra/.env.example` to `infra/.env`; export the same variables
+for core-api. Flyway applies the migrations on startup and Hibernate only validates the schema.
+
+Redis runs with append-only persistence (`redis-data` volume), so stream entries survive restarts.
+
+Worker retry settings in Compose: `WORKER_MAX_DELIVERY_ATTEMPTS` (default 5) and
+`WORKER_CLAIM_MIN_IDLE_MS` (default 30000, the wait before a failed entry is retried). With the
+defaults, a poison event is dead-lettered after about 2 minutes.
+
+Inspect dead-lettered events:
+
+```sh
+docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.created.dead-letter - +
+```
+
+### Health semantics
+
+| Probe | Checks | Redis down | PostgreSQL down |
+|-------|--------|------------|-----------------|
+| core-api `/actuator/health` (diagnostic) | all components | 503, `redis: DOWN` | 503 |
+| core-api `/actuator/health/liveness` | process state | 200 | 200 |
+| core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + consumer group, PostgreSQL + `investigations` | unhealthy | unhealthy |
+
+core-api does not need Redis to serve requests: the outbox keeps every event and retries until Redis is
+back. The worker cannot do anything without either dependency, so both are mandatory for it.
+
+## Endpoints
+
+| Method | Path                       | Notes                                                 |
+|--------|----------------------------|-------------------------------------------------------|
+| GET    | `/actuator/health`         | Diagnostic: every component (db, redis, diskSpace, …); 503 if any is down |
+| GET    | `/actuator/health/liveness` | Process alive; no external dependency |
+| GET    | `/actuator/health/readiness` | Ready to serve: PostgreSQL + app state. **Redis is not required** (Compose healthcheck) |
+| POST   | `/api/v1/incidents`        | 201 + `Location`; 400 problem+json on invalid input   |
+| GET    | `/api/v1/incidents/{id}`   | 200, or 404 problem+json when missing                 |
+| GET    | `/api/v1/incidents/{id}/investigation` | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
+
+```sh
+curl -X POST localhost:8080/api/v1/incidents -H 'Content-Type: application/json' -d '{
+  "source": "prometheus",
+  "serviceName": "checkout",
+  "severity": "HIGH",
+  "title": "5xx spike",
+  "rawPayload": {"alertname": "HighErrorRate"}
+}'
+```
+
+`severity`: `CRITICAL | HIGH | MEDIUM | LOW`. New incidents start with `status` `OPEN`.
+`rawPayload` must be a JSON object and is stored as `jsonb`.
+
+## Event flow (transactional outbox)
+
+1. `POST /api/v1/incidents` saves the incident **and** an `outbox_events` row in the same database
+   transaction. If either insert fails, both are rolled back.
+2. `OutboxPublisher` runs every `OUTBOX_POLL_INTERVAL`. It locks the oldest unpublished rows
+   (`FOR UPDATE SKIP LOCKED`, so several instances can run safely) and appends each one to the
+   Redis Stream named after the event type (`XADD incident.created`).
+3. A row gets `published_at` and `stream_message_id` **only after Redis returns the entry id**.
+4. If Redis is unavailable, the row stays unpublished, `attempts` and `last_error` are updated, and the
+   batch stops so order is preserved. The next run retries it. The API keeps accepting incidents
+   while Redis is down.
+
+Delivery is **at-least-once**: a crash after XADD but before the database commit re-publishes the
+event, so consumers must de-duplicate by `eventId`.
+
+Stream entry fields:
+
+| Field | Value |
+|-------|-------|
+| `eventId` | UUID, same as the outbox row id |
+| `eventType` | e.g. `incident.created` |
+| `event` | JSON envelope (below) |
+
+```json
+{
+  "eventId": "66899551-7456-4f1d-b57a-c7a20ee64153",
+  "eventType": "incident.created",
+  "occurredAt": "2026-12-07T09:07:11.419269Z",
+  "aggregateType": "incident",
+  "aggregateId": "ba507fb6-d9d7-4322-bcab-ecf46f898333",
+  "payload": {
+    "incidentId": "ba507fb6-d9d7-4322-bcab-ecf46f898333",
+    "source": "prometheus",
+    "serviceName": "checkout",
+    "severity": "HIGH",
+    "title": "5xx spike",
+    "status": "OPEN",
+    "createdAt": "2026-12-07T09:07:11.419269Z",
+    "rawPayload": {"alertname": "HighErrorRate"}
+  }
+}
+```
+
+Inspect the stream locally:
+
+```sh
+docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.created - +
+```
+
+## Python worker (consumer)
+
+`apps/ai-agent-worker` consumes `incident.created` with consumer group **`incident-investigators`**:
+
+- validates the envelope and payload; invalid or unsupported events go to the
+  `incident.created.dead-letter` stream and are acknowledged, so the worker never crashes on them;
+- **stores each result in PostgreSQL** (`investigations`, Flyway V3) and runs `XACK` only **after**
+  the insert is committed;
+- **idempotency rule**: one investigation per `eventId`, enforced by `UNIQUE(event_id)` and
+  `INSERT ... ON CONFLICT DO NOTHING`. Later copies of that `eventId` are only acknowledged;
+- **ack only after success**: if processing fails or PostgreSQL is unavailable, the entry stays
+  pending and is retried via `XAUTOCLAIM`. An event whose incident does not exist goes to dead-letter;
+- **retry limit / poison events**: processor or data errors are retried up to `MAX_DELIVERY_ATTEMPTS`
+  (default 5; crashes mid-processing count too). Then the worker records a `FAILED` investigation
+  (never replacing an existing `COMPLETED` one), dead-letters the entry with metadata (`originalStream`,
+  `originalMessageId`, `eventId`, `eventType`, `deliveryCount`, `failureReason`, `failedAt`, …) and
+  acknowledges it, so it cannot block other events. **Redis/PostgreSQL outages never count** toward
+  the limit: they are retried with backoff (see [`docs/architecture.md`](docs/architecture.md#retry-limit-and-poison-events));
+- reconnects to Redis and PostgreSQL with capped exponential backoff and shuts down gracefully on
+  SIGINT/SIGTERM;
+- **AI processing is still a placeholder**: deterministic rules, no LLM call
+  (`processor_version = deterministic-placeholder-v1`, `root_cause`/`confidence` NULL).
+
+Investigation storage:
+
+| Column | Notes |
+|--------|-------|
+| `id`, `incident_id` (FK, UNIQUE), `event_id` (UNIQUE) | One investigation per incident and per event |
+| `status` | `COMPLETED`, or `FAILED` when the worker gave up after `MAX_DELIVERY_ATTEMPTS` (reason in `summary`) |
+| `summary`, `root_cause`, `confidence` (0–1) | `root_cause`/`confidence` NULL until real analysis exists |
+| `recommended_actions` | JSON array of strings |
+| `priority`, `category`, `processor_version` | e.g. `P1`, `latency`, `deterministic-placeholder-v1` |
+| `created_at`, `updated_at` | Timestamps |
+
+The worker is the only writer; core-api only reads the table. **Flyway (core-api) creates the table**. In Compose the
+worker starts only after core-api is healthy (migrations done); its own readiness gate
+(`python -m agent_worker.health`, also its Compose healthcheck) still checks that the table exists.
+
+```sh
+curl localhost:8080/api/v1/incidents/<incident-id>/investigation
+```
+
+Run it in Docker together with the stack:
+
+```sh
+docker compose -f infra/docker-compose.yml --profile worker up -d --build --wait
+docker compose -f infra/docker-compose.yml logs -f core-api ai-agent-worker
+```
+
+or locally (see [`apps/ai-agent-worker/README.md`](apps/ai-agent-worker/README.md) for all settings).
+
+Backfill for incidents that have no investigation (e.g. created before Flyway V3); dry-run by default:
+
+```sh
+cd apps/ai-agent-worker
+python -m agent_worker.backfill            # lists incidents without investigation, writes nothing
+python -m agent_worker.backfill --apply    # creates them: placeholder processor, synthetic UUID5 event_id,
+                                           # one transaction per incident, never overwrites, safe to re-run
+```
+
+## Test
+
+Docker must be running: the integration tests start PostgreSQL 17 and Redis 8 with Testcontainers.
+
+```sh
+# Java (JDK 25, Maven 3.9+)
+cd apps/core-api
+mvn -B test
+
+# Python (3.12+; CI uses 3.14)
+cd apps/ai-agent-worker
+python -m venv .venv && .venv/Scripts/activate     # Linux/macOS: source .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest
+
+# Compose files
+docker compose -f infra/docker-compose.yml config -q
+docker compose -f infra/docker-compose.yml --profile worker config -q
+```
+
+What the suites cover:
+
+- **Java (39 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
+  `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
+  `InvestigationIntegrationTest` (V3 schema and read endpoint), `HealthIntegrationTest`, and
+  `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
+  profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
+- **Python (113 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+  `tests/test_persistence.py` (8 tests) and `tests/test_backfill.py` (13 tests) run against a
+  Testcontainers PostgreSQL with core-api's Flyway scripts applied.
+
+Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
+the run is then incomplete). CI does not allow that; see below.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `main`/`master`, on pull requests, and manually
+(`workflow_dispatch`), on GitHub-hosted `ubuntu-24.04` runners (Docker included). Three parallel jobs:
+
+| Job | Steps |
+|-----|-------|
+| `compose` | `docker compose ... config -q` for the default and `worker` profiles; checks that the default profile is still only `postgres redis` |
+| `java` | Temurin JDK 25 (Maven cache keyed on `pom.xml`) → `docker info` → `mvn -B test` → report check |
+| `python` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `docker info` → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check |
+
+**Report check**: `.github/scripts/check_test_reports.py` reads the JUnit XML reports and fails the job
+if any test was skipped, or if a Testcontainers class/module ran fewer tests than expected (`--expect
+NAME=COUNT`, e.g. `tests.test_persistence=8`). A runner without Docker therefore fails, instead of
+passing green with skipped integration tests. When adding integration tests, raise the counts in
+`ci.yml`. Test reports are uploaded as artifacts when a job fails.
+
+The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
+no secrets; test databases are throwaway containers.
+
+Run the same checks locally (from the repo root, after the tests above):
+
+```sh
+python .github/scripts/check_test_reports.py --expect InvestigationIntegrationTest=9 apps/core-api/target/surefire-reports/TEST-*.xml
+(cd apps/ai-agent-worker && python -m pytest --junitxml=test-results/junit.xml)
+python .github/scripts/check_test_reports.py --expect tests.test_persistence=8 apps/ai-agent-worker/test-results/junit.xml
+```
