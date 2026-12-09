@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -61,15 +61,19 @@ class InvestigationRecord:
 
     @classmethod
     def completed(cls, result: InvestigationResult) -> InvestigationRecord:
-        # The placeholder does not determine a root cause or a confidence; both stay NULL ("not assessed").
+        # The placeholder does not assess a root cause or a confidence: both stay NULL ("not assessed").
+        # The AI processor sets both; confidence is stored with 3 decimals (NUMERIC(4,3)).
+        confidence = None
+        if result.confidence is not None:
+            confidence = Decimal(str(result.confidence)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
         return cls(
             id=uuid.uuid4(),
             incident_id=result.incident_id,
             event_id=result.event_id,
             status=InvestigationStatus.COMPLETED,
             summary=result.summary,
-            root_cause=None,
-            confidence=None,
+            root_cause=result.root_cause,
+            confidence=confidence,
             recommended_actions=result.recommended_actions,
             priority=result.priority,
             category=result.category,

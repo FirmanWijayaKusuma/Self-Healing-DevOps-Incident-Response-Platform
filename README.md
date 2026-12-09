@@ -5,7 +5,9 @@ Current slice:
 ```text
 POST incident -> PostgreSQL (incident + outbox row, one transaction)
               -> OutboxPublisher -> Redis Stream "incident.created"
-              -> consumer group "incident-investigators" -> Python ai-agent-worker (placeholder, no AI yet)
+              -> consumer group "incident-investigators" -> Python ai-agent-worker
+                   PROCESSOR_MODE=placeholder (default): deterministic rules, no external call
+                   PROCESSOR_MODE=gemini: sanitized context -> LiteLLM gateway -> Gemini -> validated JSON
               -> PostgreSQL "investigations" (INSERT, then XACK)
               -> GET /api/v1/incidents/{id}/investigation
 ```
@@ -17,8 +19,10 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ```text
 apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V3 in src/main/resources/db/migration)
 apps/ai-agent-worker/     Python Redis Streams consumer; writes investigations to PostgreSQL (see its README)
-infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker"
-infra/.env.example        Environment variables shared by Compose and core-api
+infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
+                          LiteLLM gateway under profile "ai"
+infra/litellm/config.yaml LiteLLM gateway config (routes gemini/*; secrets come from the environment)
+infra/.env.example        Environment variables shared by Compose and core-api (placeholders only, no secrets)
 .github/workflows/ci.yml  CI: Compose validation, Java tests, Python tests (see "CI")
 ```
 
@@ -70,6 +74,40 @@ To override them for Compose, copy `infra/.env.example` to `infra/.env`; export 
 for core-api. Flyway applies the migrations on startup and Hibernate only validates the schema.
 
 Redis runs with append-only persistence (`redis-data` volume), so stream entries survive restarts.
+
+### AI processing with Gemini (opt-in)
+
+The worker defaults to `PROCESSOR_MODE=placeholder` (deterministic, no external call). To let Gemini
+investigate, run the LiteLLM gateway (profile `ai`) and switch the worker to `gemini`. The secrets go
+in `infra/.env` (git-ignored) or the shell, **never in a tracked file**:
+
+```sh
+# infra/.env  (copy infra/.env.example; this file is ignored by git)
+PROCESSOR_MODE=gemini
+GEMINI_MODEL=<model id from https://ai.google.dev/gemini-api/docs/models>   # sent as gemini/<id>
+GEMINI_API_KEY=<your Gemini API key>        # only the LiteLLM container receives it
+LITELLM_MASTER_KEY=sk-<random string>       # the worker authenticates to the gateway with this
+
+docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d --build --wait
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PROCESSOR_MODE` | `placeholder` | `placeholder` or `gemini` |
+| `GEMINI_MODEL` | – (required for `gemini`) | Gemini model ID; the worker sends `gemini/<GEMINI_MODEL>` to LiteLLM |
+| `GEMINI_API_KEY` | – | Gemini API key, passed **only** to the LiteLLM container |
+| `LITELLM_BASE_URL` | `http://litellm:4000` in Compose, `http://localhost:4000` for a host-run worker | Gateway URL |
+| `LITELLM_MASTER_KEY` | – (required for `gemini` and for the gateway) | Gateway key; the gateway refuses to start without it |
+| `LITELLM_PORT` | `4000` | Host port of the gateway, bound to `127.0.0.1` only |
+| `AI_REQUEST_TIMEOUT_S` | `30` | Timeout of one LLM request (must stay below the worker's 60 s lock TTL) |
+| `AI_FALLBACK` | `none` | `none`: while LiteLLM/Gemini is unavailable, entries stay pending and are retried. `placeholder`: the deterministic processor answers instead |
+
+What leaves the worker: only an allowlisted, redacted context (`source`, `serviceName`, `severity`,
+`title`, `alertname`, error type, a log excerpt of at most 40 lines / 2000 characters). `rawPayload`
+is never sent whole; credentials, tokens, keys, e-mail addresses, phone/card/ID numbers and IP addresses
+are replaced by markers. Gemini must answer with JSON (`summary`, `rootCause`, `confidence` 0–1,
+`recommendedActions`, `priority` P1–P4, `category`), which is validated before anything is stored.
+Details: [`docs/architecture.md`](docs/architecture.md#ai-processing-gemini-through-litellm).
 
 Worker retry settings in Compose: `WORKER_MAX_DELIVERY_ATTEMPTS` (default 5) and
 `WORKER_CLAIM_MIN_IDLE_MS` (default 30000, the wait before a failed entry is retried). With the
@@ -186,8 +224,13 @@ docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.
   the limit: they are retried with backoff (see [`docs/architecture.md`](docs/architecture.md#retry-limit-and-poison-events));
 - reconnects to Redis and PostgreSQL with capped exponential backoff and shuts down gracefully on
   SIGINT/SIGTERM;
-- **AI processing is still a placeholder**: deterministic rules, no LLM call
-  (`processor_version = deterministic-placeholder-v1`, `root_cause`/`confidence` NULL).
+- **processor** (`PROCESSOR_MODE`): `placeholder` (default) uses deterministic rules
+  (`processor_version = deterministic-placeholder-v1`, `root_cause`/`confidence` NULL); `gemini` asks
+  Gemini through LiteLLM (`processor_version = litellm:gemini/<model>`, with `root_cause` and
+  `confidence`). An **invalid AI answer** (not JSON, schema violation, truncated) is never stored as
+  `COMPLETED`: it counts as a failed attempt and is retried up to `MAX_DELIVERY_ATTEMPTS`. A **timeout,
+  rate limit (429) or gateway error** leaves the entry pending without using up an attempt (or, with
+  `AI_FALLBACK=placeholder`, the deterministic processor answers).
 
 Investigation storage:
 
@@ -195,9 +238,9 @@ Investigation storage:
 |--------|-------|
 | `id`, `incident_id` (FK, UNIQUE), `event_id` (UNIQUE) | One investigation per incident and per event |
 | `status` | `COMPLETED`, or `FAILED` when the worker gave up after `MAX_DELIVERY_ATTEMPTS` (reason in `summary`) |
-| `summary`, `root_cause`, `confidence` (0–1) | `root_cause`/`confidence` NULL until real analysis exists |
+| `summary`, `root_cause`, `confidence` (0–1) | `root_cause`/`confidence` set by Gemini; NULL for the placeholder (not assessed) |
 | `recommended_actions` | JSON array of strings |
-| `priority`, `category`, `processor_version` | e.g. `P1`, `latency`, `deterministic-placeholder-v1` |
+| `priority`, `category`, `processor_version` | e.g. `P1`, `latency`, `deterministic-placeholder-v1` or `litellm:gemini/<model>` |
 | `created_at`, `updated_at` | Timestamps |
 
 The worker is the only writer; core-api only reads the table. **Flyway (core-api) creates the table**. In Compose the
@@ -244,6 +287,7 @@ python -m pytest
 # Compose files
 docker compose -f infra/docker-compose.yml config -q
 docker compose -f infra/docker-compose.yml --profile worker config -q
+docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q
 ```
 
 What the suites cover:
@@ -253,8 +297,10 @@ What the suites cover:
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (113 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
-  `tests/test_persistence.py` (8 tests) and `tests/test_backfill.py` (13 tests) run against a
+- **Python (183 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+  `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
+  with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed);
+  `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
 
 Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
@@ -267,23 +313,23 @@ the run is then incomplete). CI does not allow that; see below.
 
 | Job | Steps |
 |-----|-------|
-| `compose` | `docker compose ... config -q` for the default and `worker` profiles; checks that the default profile is still only `postgres redis` |
+| `compose` | `docker compose ... config -q` for the default, `worker`, and `worker` + `ai` profiles; checks that the default profile is still only `postgres redis` |
 | `java` | Temurin JDK 25 (Maven cache keyed on `pom.xml`) → `docker info` → `mvn -B test` → report check |
 | `python` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `docker info` → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check |
 
 **Report check**: `.github/scripts/check_test_reports.py` reads the JUnit XML reports and fails the job
 if any test was skipped, or if a Testcontainers class/module ran fewer tests than expected (`--expect
-NAME=COUNT`, e.g. `tests.test_persistence=8`). A runner without Docker therefore fails, instead of
+NAME=COUNT`, e.g. `tests.test_persistence=11`). A runner without Docker therefore fails, instead of
 passing green with skipped integration tests. When adding integration tests, raise the counts in
 `ci.yml`. Test reports are uploaded as artifacts when a job fails.
 
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
-no secrets; test databases are throwaway containers.
+no secrets (no Gemini key: LiteLLM is mocked in the tests); test databases are throwaway containers.
 
 Run the same checks locally (from the repo root, after the tests above):
 
 ```sh
 python .github/scripts/check_test_reports.py --expect InvestigationIntegrationTest=9 apps/core-api/target/surefire-reports/TEST-*.xml
 (cd apps/ai-agent-worker && python -m pytest --junitxml=test-results/junit.xml)
-python .github/scripts/check_test_reports.py --expect tests.test_persistence=8 apps/ai-agent-worker/test-results/junit.xml
+python .github/scripts/check_test_reports.py --expect tests.test_persistence=11 apps/ai-agent-worker/test-results/junit.xml
 ```

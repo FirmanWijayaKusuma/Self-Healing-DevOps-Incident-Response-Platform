@@ -1,4 +1,9 @@
-"""Deterministic placeholder investigation. No LLM or external call: same event in, same result out."""
+"""Investigation processors and the result they produce.
+
+`PlaceholderInvestigationProcessor` is deterministic: no LLM or external call, same event in, same result
+out. It is the default processor, the test double, and the optional fallback of the AI processor
+(see `agent_worker.ai_processor`).
+"""
 
 from __future__ import annotations
 
@@ -39,6 +44,17 @@ _ACTIONS = {
 }
 
 
+class ProcessorUnavailableError(RuntimeError):
+    """A dependency of the processor (e.g. the LiteLLM gateway or Gemini) is unavailable: timeout,
+    rate limit, gateway or connection error. Transient: the entry stays pending and the attempt does not
+    count towards MAX_DELIVERY_ATTEMPTS, like a Redis or PostgreSQL outage."""
+
+
+class InvalidProcessorOutputError(RuntimeError):
+    """The processor produced an unusable result (e.g. the model's JSON is invalid or breaks the schema).
+    Counts as a processing attempt: retried up to MAX_DELIVERY_ATTEMPTS, then dead-lettered."""
+
+
 class InvestigationResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -50,16 +66,23 @@ class InvestigationResult(BaseModel):
     category: str
     summary: str
     recommended_actions: tuple[str, ...]
+    root_cause: str | None = None   # None = not assessed (the placeholder never assesses it)
+    confidence: float | None = None  # 0..1; None = not assessed
     processor: str = PROCESSOR_NAME
     ai_generated: bool = False
 
 
 class InvestigationProcessor(Protocol):
+    # Stored as processor_version, also on FAILED investigations.
+    name: str
+
     def process(self, event: IncidentCreatedEvent) -> InvestigationResult: ...
 
 
 class PlaceholderInvestigationProcessor:
-    """Rule-based stand-in until real AI processing exists."""
+    """Rule-based processor: PROCESSOR_MODE=placeholder, test double, and optional AI fallback."""
+
+    name = PROCESSOR_NAME
 
     def process(self, event: IncidentCreatedEvent) -> InvestigationResult:
         payload = event.payload

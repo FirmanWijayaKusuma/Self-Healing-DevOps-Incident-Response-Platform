@@ -15,7 +15,7 @@ from redis.retry import Retry
 
 from agent_worker.config import Settings
 from agent_worker.persistence import PostgresInvestigationRepository, build_pool
-from agent_worker.processor import PlaceholderInvestigationProcessor
+from agent_worker.processor import InvestigationProcessor, PlaceholderInvestigationProcessor
 from agent_worker.redis_consumer import DependencyUnavailableError, StreamConsumer
 
 log = logging.getLogger("agent_worker")
@@ -49,6 +49,20 @@ def build_client(settings: Settings) -> redis.Redis:
     )
 
 
+def build_processor(settings: Settings) -> tuple[InvestigationProcessor, Callable[[], None]]:
+    """The processor selected by PROCESSOR_MODE, plus a function that releases its resources."""
+    if settings.processor_mode == "placeholder":
+        return PlaceholderInvestigationProcessor(), lambda: None
+
+    from agent_worker.ai_processor import FallbackProcessor, GeminiInvestigationProcessor, LiteLlmClient
+
+    client = LiteLlmClient(settings.litellm_base_url, settings.litellm_master_key, settings.ai_request_timeout_s)
+    processor: InvestigationProcessor = GeminiInvestigationProcessor(client, settings.gemini_model)
+    if settings.ai_fallback == "placeholder":
+        processor = FallbackProcessor(processor, PlaceholderInvestigationProcessor())
+    return processor, client.close
+
+
 def main() -> int:
     settings = Settings.from_env()
     logging.basicConfig(
@@ -59,10 +73,12 @@ def main() -> int:
     stop = threading.Event()
     install_signal_handlers(stop)
 
+    processor, close_processor = build_processor(settings)
+    log.info("processor=%s mode=%s ai_fallback=%s", processor.name, settings.processor_mode,
+             settings.ai_fallback if settings.processor_mode != "placeholder" else "n/a")
     client = build_client(settings)
     pool = build_pool(settings)
-    consumer = StreamConsumer(
-        client, settings, PlaceholderInvestigationProcessor(), PostgresInvestigationRepository(pool))
+    consumer = StreamConsumer(client, settings, processor, PostgresInvestigationRepository(pool))
     try:
         consumer.run(stop)
         return 0
@@ -71,6 +87,7 @@ def main() -> int:
     finally:
         pool.close()
         client.close()
+        close_processor()
 
 
 if __name__ == "__main__":

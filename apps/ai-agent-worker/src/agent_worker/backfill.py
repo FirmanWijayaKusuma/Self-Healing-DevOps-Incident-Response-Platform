@@ -6,7 +6,7 @@
 Rules:
   * Only incidents without an investigation are processed; an existing investigation is never
     overwritten (`INSERT ... ON CONFLICT DO NOTHING` through PostgresInvestigationRepository).
-  * The processor is the same deterministic placeholder the worker uses (`deterministic-placeholder-v1`).
+  * The processor is always the deterministic placeholder (`deterministic-placeholder-v1`), never Gemini.
   * The event_id is synthetic and stable: UUID5(BACKFILL_NAMESPACE, incident_id). It never collides
     with real outbox event IDs (random UUID4) and is identical on every run, so re-running is safe.
   * Every incident is saved in its own transaction; one failure does not stop or roll back the others.

@@ -1,5 +1,212 @@
 # Claude Code Report
 
+## Commit readiness check: LiteLLM integration
+
+Date: 2026-12-09 · Status: **Ready to commit. No secret in any file that would be committed; all validations green with 0 skipped tests. Not committed, not pushed.** No secret value is written here; `infra/.env` was read only to compare values and was not changed.
+
+### 1. Secrets
+
+- `infra/.env.example`: the user's working copy again had non-empty values (7 characters each, placeholder-length, not the real keys) on `GEMINI_API_KEY` and `LITELLM_MASTER_KEY`, plus a stray blank line between them. Both are now `GEMINI_API_KEY=` and `LITELLM_MASTER_KEY=`; nothing else changed (`GEMINI_MODEL=gemma-4-31b-it` kept: a model ID, not a secret).
+- `infra/.env`: not tracked (`git ls-files --error-unmatch` fails), ignored by `.gitignore:1:.env`, never in any commit (`git log --all -- infra/.env` empty). Not modified.
+- **Secret scan** of all 20 files that would be committed (15 modified, 5 new; ignored files excluded):
+  - exact match against the real values from `infra/.env`: **0 hits**;
+  - generic patterns (Google/`sk-`/AWS/GitHub keys, JWT, private keys, `*_KEY|SECRET|PASSWORD|TOKEN=` assignments): 21 hits, all reviewed and harmless — documentation placeholders (`sk-<random string>`), variable names in `config.py` / `test_persistence.py`, the redaction word list in `sanitizer.py`, the test-only `sk-unit-test-master-key`, the existing local dev default `POSTGRES_PASSWORD=incident`, and the made-up fixtures in `tests/test_sanitizer.py` (+ their mention in this report).
+
+### 2. Review of the change set
+
+`git status --short`: 15 modified, 5 untracked (`ai_processor.py`, `sanitizer.py`, `test_ai_processor.py`, `test_sanitizer.py`, `infra/litellm/config.yaml`). `git diff --stat`: 15 files, 576 insertions, 52 deletions. `git diff --check`: clean. Nothing staged. `graphify-out/` not touched and still ignored.
+
+### 3. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml config -q` | OK (services: `postgres redis`) |
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| `mvn -B test` | BUILD SUCCESS, **39 tests, 0 failures, 0 errors, 0 skipped** |
+| `python -m pytest` (venv) | **183 passed, 0 skipped** |
+| `check_test_reports.py` (as in CI) | Java `InvestigationIntegrationTest` 9 ≥ 9; Python `test_persistence` 11 ≥ 11, `test_backfill` 13 ≥ 13; 0 skipped |
+
+The first test run happened while Docker Desktop was not running: Maven reported 22 and pytest 24 **skipped** Testcontainers tests (exactly the situation CI rejects). Docker Desktop was started (engine ready after 34 s) and both suites were run again; the numbers above are from that second run.
+
+### 4. Observations (not blockers)
+
+- **Main stack after the Docker restart**: `postgres` and `redis` are `Exited (0)` since 2026-12-08 (clean shutdown); they have no `restart:` policy, while core-api, the worker and litellm have `restart: unless-stopped` and came back, so core-api restarts and the worker is unhealthy without a database. Nothing was started or changed. To resume: `docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai up -d --wait` (the worker is in `gemini` mode and will process the pending smoke incident `8beffaad-…`). Adding `restart: unless-stopped` to postgres/redis is a possible follow-up.
+- In Git Bash `python` currently resolves to the Microsoft Store alias; the checks used `apps/ai-agent-worker/.venv/Scripts/python.exe`.
+- GitHub push protection might flag the fake key formats in `tests/test_sanitizer.py` on a future push; if so, build them by string concatenation.
+
+### 5. Verdict
+
+The LiteLLM integration is **ready to commit**. Files for the commit: the 20 listed by `git status --short` (no `infra/.env`, no `graphify-out/`). Suggested message: `feat(worker): Gemini investigations through LiteLLM gateway`.
+
+## Gemini + LiteLLM setup and first real smoke test
+
+Date: 2026-12-08 · Status: **First attempt with `gemini-3.8-flash` failed (400 `temperature`, fixed; then 503 + 429 free-tier quota of 20/day). Retry with `gemma-4-31b-it` SUCCEEDED: investigation COMPLETED with `processor_version = litellm:gemini/gemma-4-31b-it`; a second pending entry is waiting out Gemini 503s. No commit.** No secret value appears in this report or was printed to the terminal; keys were checked only for presence and length.
+
+### 1. `infra/.env`
+
+- `infra/.env` did not exist. It was created from `infra/.env.example`. It is git-ignored (`.gitignore:1:.env`).
+- **Finding: the real `GEMINI_API_KEY` (length 53) and a `LITELLM_MASTER_KEY` (length 46) had been typed into the tracked `infra/.env.example`.** They were never committed: `HEAD` has no `GEMINI_API_KEY` line, nothing was staged, and there is no remote. Both values were moved into `infra/.env`, and `infra/.env.example` is back to empty placeholders (`GEMINI_API_KEY=`, `LITELLM_MASTER_KEY=`, `GEMINI_MODEL=`). A scan of all 91 non-ignored files found neither value. Rotating the key is therefore not required, but the editor buffer of `infra/.env.example` should not be saved over the cleaned file.
+- `GEMINI_MODEL` was `gemini/gemini-3.8 flash` (with a space, which the worker rejects at startup). It is now `gemini-3.8-flash` in `infra/.env`; the model was accepted by Gemini (no 404).
+
+| Setting (`infra/.env`) | State |
+|---|---|
+| `PROCESSOR_MODE` | `gemini` |
+| `AI_FALLBACK` | `none` |
+| `GEMINI_MODEL` | `gemini-3.8-flash` (sent as `gemini/gemini-3.8-flash`) |
+| `GEMINI_API_KEY` | set (length 53); value not shown |
+| `LITELLM_MASTER_KEY` | set (length 46, `sk-` prefix); value not shown |
+| `LITELLM_BASE_URL` | `http://litellm:4000` |
+
+Compose check (`config --format json`, evaluated without printing values): the worker has `LITELLM_MASTER_KEY` and **no** `GEMINI_API_KEY`; the gateway has `GEMINI_API_KEY`; both use the same master key.
+
+### 2. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` | OK; default services still `postgres redis` |
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| `mvn -B test` | 39 tests, 0 failures, 0 errors, 0 skipped |
+| `python -m pytest` | 183 passed, 0 skipped |
+| `docker compose --env-file infra/.env ... --profile worker --profile ai up -d --build --wait` | exit 0; postgres, redis, core-api, litellm, ai-agent-worker healthy |
+
+### 3. Smoke test incident → investigation
+
+Worker startup: `processor=litellm:gemini/gemini-3.8-flash mode=gemini ai_fallback=none`. Two smoke incidents were created (`501b6436-…`, `8beffaad-…`; synthetic data, no personal data).
+
+| Step | Gateway/Gemini answer | Worker behaviour |
+|---|---|---|
+| 1st run | HTTP 400 `UnsupportedParamsError`: `gemini-3.8-flash` does not support `temperature` | `processor unavailable … attempt not counted`; entry pending |
+| Fix | `temperature` removed from the request (`ai_processor.py`); regression assert added to `test_request_goes_to_litellm_with_master_key_and_gemini_model`; `docs/architecture.md` updated. `drop_params` deliberately not enabled, so unsupported parameters stay visible | worker image rebuilt |
+| 2nd run (~5 min) | HTTP 503 `UNAVAILABLE`: "This model is currently experiencing high demand"; then HTTP 429 `RESOURCE_EXHAUSTED`, quota `GenerateRequestsPerDayPerProjectPerModel-FreeTier`, **limit 20 requests/day per model**, `retryDelay` ~26 min | both entries `DEFERRED` every ~30 s, never dead-lettered, no `FAILED`/`COMPLETED` row |
+
+**Result: FAILED (not completed); no investigation was stored, so there is no `processor_version` to report yet.** The configuration itself is proven: requests reached Gemini through LiteLLM with valid authentication (no 401/403) and a recognised model (no 404).
+
+State after the test: `XPENDING incident.created` = 2 (the two smoke incidents); dead-letter length unchanged (3, the old test entries); the worker container was **stopped** (`docker compose stop ai-agent-worker`, exit 0) so the 30-second retries stop using the daily quota. core-api, litellm, postgres and redis keep running. Starting the worker again (`docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai up -d --wait`) processes the two pending entries.
+
+### 3b. Retry with `gemma-4-31b-it` — **SUCCESS**
+
+The user changed the model to `gemma-4-31b-it` (served by the Gemini API, sent as `gemini/gemma-4-31b-it`). `infra/.env` already had it. The key values had again been saved into the tracked `infra/.env.example` (identical to `infra/.env`, never committed); the secret lines were cleared again, `GEMINI_MODEL=gemma-4-31b-it` was kept there (not a secret).
+
+The worker was started again (`up -d --wait`, worker recreated; log: `processor=litellm:gemini/gemma-4-31b-it mode=gemini ai_fallback=none`). No new incident was created; the two pending smoke incidents were processed:
+
+| Incident | Result |
+|---|---|
+| `501b6436-…` | **COMPLETED**, `processor_version = litellm:gemini/gemma-4-31b-it`, priority `P1`, category `dependency`, `rootCause` and `confidence` present, 4 recommended actions (texts not reproduced here) |
+| `8beffaad-…` | still pending: 5× HTTP 503 "model is currently experiencing high demand" (no 429 this time). `DEFERRED`, attempt not counted, retried every ~30 s; the worker was left running so it completes when Gemini has capacity |
+
+Dead-letter length unchanged (3, old test entries). End-to-end path proven: incident → outbox → Redis → worker → sanitized context → LiteLLM → Gemini API (Gemma) → schema-validated JSON → `investigations` (COMPLETED) → XACK → `GET /api/v1/incidents/{id}/investigation`.
+
+### 4. Lessons / follow-ups
+
+- **Retry pacing vs. a 20-requests/day free tier**: the worker retried each pending entry every `CLAIM_MIN_IDLE_MS` (30 s). With Gemini overloaded (503), those retries likely used up the daily quota. Recommended next change: on 429/503, back off (honour `retryDelay` / `Retry-After`, or a growing per-entry delay) instead of retrying every 30 s; and consider a paid tier or another model with quota for real use.
+- **LiteLLM model metadata**: `gemini-3.8-flash` rejects `temperature`; the request now sends only `model`, `messages`, `response_format` and `max_tokens`.
+- Files changed by this step: `apps/ai-agent-worker/src/agent_worker/ai_processor.py` (no `temperature`), `apps/ai-agent-worker/tests/test_ai_processor.py` (+1 assert), `docs/architecture.md` (request description), `infra/.env.example` (secrets back to empty placeholders), `work/claude-report.md`. Created (git-ignored): `infra/.env`. Not touched: `graphify-out/`. No commit, no push.
+
+## LiteLLM + Gemini as the first AI processor
+
+Date: 2026-12-08 · Base: commit `50df188` (initial baseline) · Status: **Implemented and tested. Not committed. No real Gemini call made: `GEMINI_API_KEY` is not set in the local environment.**
+
+### Flow
+
+```text
+incident.created -> Python worker -> sanitized incident context -> LiteLLM gateway -> Gemini API
+                 -> structured investigation (JSON + schema validated) -> PostgreSQL investigations -> XACK
+```
+
+### Requirements → implementation
+
+| # | Requirement | Implementation |
+|---|-------------|----------------|
+| 1 | LiteLLM in Compose, profile `ai` | Service `litellm`, image `ghcr.io/berriai/litellm:v1.112.3` (pinned; currently what `latest` points to), config `infra/litellm/config.yaml`. Healthcheck: python → `/health/liveliness` (no curl in the image). Port bound to `127.0.0.1` only. The worker has `depends_on: litellm (service_healthy, required: false)`, so the `worker` profile alone still works |
+| 2 | Model format `gemini/<MODEL_ID>` | Gateway `model_list` has a provider wildcard `gemini/*` (only Gemini routable; verified: `gpt-4o` → 400). The worker sends `gemini/<GEMINI_MODEL>` (a `gemini/` prefix in the variable is accepted, not doubled) |
+| 3 | Env config | `GEMINI_API_KEY` (gateway only), `GEMINI_MODEL`, `LITELLM_BASE_URL`, `LITELLM_MASTER_KEY`; plus `AI_REQUEST_TIMEOUT_S` (30) and `AI_FALLBACK` (none) |
+| 4/5 | No key in the repo; placeholders only in `infra/.env.example` | Empty `GEMINI_API_KEY=` / `LITELLM_MASTER_KEY=` / `GEMINI_MODEL=` in `.env.example`. Compose uses `${VAR:-}` (no default key). The gateway container **refuses to start** without `LITELLM_MASTER_KEY` (tested). `infra/.env` is git-ignored (verified with `git check-ignore`) |
+| 6 | Deterministic processor kept | Default mode, test double (all consumer tests), optional fallback `AI_FALLBACK=placeholder`; the backfill always uses it |
+| 7 | `PROCESSOR_MODE=placeholder\|gemini`, default placeholder | `Settings.processor_mode`; invalid values, missing model/key or timeout ≥ lock TTL stop the worker at startup |
+| 8 | Sanitizer / allowlist | `agent_worker/sanitizer.py`: only `source`, `serviceName`, `severity`, `title`, `alertname`, `errorType`, `logExcerpt` (≤ 40 lines / 2000 chars). Redacts credentials, tokens, keys, e-mail, phone, card/ID numbers, IPs on every string (also title) |
+| 9 | JSON schema | `AiInvestigation` (pydantic, strict, `extra="forbid"`): `summary`, `rootCause` (string\|null, required), `confidence` 0..1, `recommendedActions` (1–10), `priority` P1–P4, `category` (≤ 50, lower-cased). Requested with `response_format: json_object` |
+| 10 | Validate before storing | Parse + schema validation in `parse_ai_investigation()` before any `InvestigationResult` exists |
+| 11 | Invalid/timeout/rate limit/gateway error: no XACK, retry, no COMPLETED from invalid output | See "Failure handling" |
+| 12 | `processor_version` shows the model | `litellm:gemini/<model>` (also on `FAILED` rows from this processor) |
+| 13 | Endpoint contracts unchanged | No Java change; same columns (`root_cause`, `confidence` now filled). Java tests unchanged, 39/39 |
+| 14/15/16 | No Hermes/MongoDB/Kafka/Debezium/Guardrails; `graphify-out/` untouched; no commit | Respected |
+
+### Failure handling (decision for review)
+
+| Failure | Class | Behaviour |
+|---------|-------|-----------|
+| Timeout, connection error, HTTP 429, any other non-2xx (incl. 401/403, 5xx), malformed gateway body | `ProcessorUnavailableError` (transient) | Entry **not acked**, attempt **refunded** (new outcome `DEFERRED`), retried via `XAUTOCLAIM` after `CLAIM_MIN_IDLE_MS`, never dead-lettered. Polling continues, so other entries are not blocked. With `AI_FALLBACK=placeholder`: the placeholder answers instead |
+| Not JSON, schema violation, `finish_reason` ≠ `stop` (truncated/content filter), empty content | `InvalidProcessorOutputError` | Entry **not acked**; **counts** as an attempt (the existing poison-event path): after `MAX_DELIVERY_ATTEMPTS` a `FAILED` investigation + dead-letter. Never `COMPLETED`; the fallback is not used for it |
+
+Why: a gateway/Gemini outage or rate limit is a dependency problem like Redis/PostgreSQL being down, so it must not push events to the dead-letter stream. Treating 401/403 as transient is deliberate: a wrong key makes events wait rather than dead-lettering all of them. An invalid answer is specific to this event and model, so it uses the bounded budget. Trade-off: during a long outage every pending entry is retried every `CLAIM_MIN_IDLE_MS` (30 s) with a warning log; a rate-limit cool-down is listed as a next step.
+
+LiteLLM's own retries are off (`num_retries: 0`) so retries are not multiplied; `AI_REQUEST_TIMEOUT_S` (30 s) must stay below the 60 s eventId lock TTL (validated).
+
+### Files
+
+**Created**
+
+- `apps/ai-agent-worker/src/agent_worker/sanitizer.py`: allowlist, redaction rules, length limits.
+- `apps/ai-agent-worker/src/agent_worker/ai_processor.py`: `LiteLlmClient` (httpx), `AiInvestigation` schema, `parse_ai_investigation`, `GeminiInvestigationProcessor`, `FallbackProcessor`, system prompt.
+- `apps/ai-agent-worker/tests/test_sanitizer.py` (18 tests), `apps/ai-agent-worker/tests/test_ai_processor.py` (51 tests).
+- `infra/litellm/config.yaml`: gateway config, no secrets (`os.environ/...`).
+
+**Modified**
+
+- `apps/ai-agent-worker/src/agent_worker/processor.py`: `ProcessorUnavailableError`, `InvalidProcessorOutputError`; `InvestigationResult.root_cause` / `confidence` (default None); `name` on the processor protocol and the placeholder.
+- `.../config.py`: `processor_mode`, `gemini_model`, `litellm_base_url`, `litellm_master_key` (repr=False), `ai_request_timeout_s`, `ai_fallback` + validation.
+- `.../main.py`: `build_processor(settings)`; logs the active processor; closes the HTTP client on shutdown.
+- `.../redis_consumer.py`: `ProcessorUnavailableError` → refund + `Outcome.DEFERRED`; `FAILED` rows use the processor's name as `processor_version`; docstring.
+- `.../persistence.py`: `InvestigationRecord.completed` stores `root_cause` and `confidence` (rounded half-up to 3 decimals).
+- `.../backfill.py`: docstring only (always the placeholder).
+- `apps/ai-agent-worker/pyproject.toml`: dependency `httpx>=0.28`.
+- `apps/ai-agent-worker/tests/test_persistence.py`: +1 Testcontainers test (Gemini result stored with model version, root cause, confidence 0.8567 → 0.857).
+- `infra/docker-compose.yml`: `litellm` service (profile `ai`); worker AI env + optional dependency on the gateway.
+- `infra/.env.example`: AI variables, empty secret placeholders.
+- `.github/workflows/ci.yml`: compose step for `--profile worker --profile ai`; `tests.test_persistence=11`.
+- `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md`: AI mode, sanitizer, schema, failure classes, secrets, config; stale test counts fixed (Python 183, `test_persistence` 11).
+
+### Tests
+
+| Requirement | Test(s) |
+|-------------|---------|
+| Sanitizer drops credentials and PII | `test_credentials_and_pii_never_reach_the_context`, `test_title_and_service_name_are_redacted_too`, `test_redact[...]` (10 cases), `test_secret_on_the_cut_line_is_redacted_before_truncation`, bounds and allowlist tests |
+| Payload sent to LiteLLM | `test_request_goes_to_litellm_with_master_key_and_gemini_model` (URL, Bearer key, `gemini/<id>`, `json_object`), `test_user_message_is_exactly_the_sanitized_context` (exact user message; raw request contains no secret, e-mail, cookie, incidentId, eventId) |
+| Valid JSON stored | `test_valid_answer_is_stored_as_completed_and_acked`, `test_gemini_result_is_stored_with_model_version_root_cause_and_confidence` (real PostgreSQL) |
+| Invalid response not acked | `test_invalid_answers_are_rejected` (15 cases), `test_incomplete_or_empty_answers_are_invalid_output` (4), `test_invalid_answer_is_not_acked_and_retried_until_the_limit` (FAILED, FAILED, DEAD_LETTERED; FAILED row, never COMPLETED), `test_invalid_answer_then_valid_answer_completes` |
+| Timeout / rate limit retryable | `test_timeouts_rate_limits_and_gateway_errors_are_unavailability` (9 cases), `test_timeout_and_rate_limit_stay_pending_without_using_up_attempts` (timeout, 429, 503: 6 failures with a budget of 2, still pending, attempt counter 0, then PROCESSED), `test_unavailability_does_not_block_other_entries` |
+| Deterministic fallback works | `test_fallback_answers_with_the_placeholder_when_the_gateway_is_unavailable`, `test_fallback_is_not_used_for_invalid_ai_output`, `test_placeholder_mode_is_the_default_and_makes_no_http_call`, all existing consumer tests (placeholder) |
+| Config | `test_invalid_ai_configuration_fails_at_startup` (7 cases), `test_master_key_is_not_in_the_settings_repr`, `test_gemini_mode_builds_the_gemini_processor_with_optional_fallback` |
+
+LiteLLM is mocked with `httpx.MockTransport`; no test needs an API key or network.
+
+### Commands and results
+
+| Command | Result |
+|---------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK (default services still `postgres redis`) |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK (also `--profile worker` alone: OK) |
+| `mvn -B test` (apps/core-api) | BUILD SUCCESS: **39 tests, 0 failures, 0 errors, 0 skipped** |
+| `python -m pytest` (apps/ai-agent-worker) | **183 passed, 0 skipped** (113 before + 18 sanitizer + 51 AI processor + 1 persistence) |
+| `check_test_reports.py --expect tests.test_persistence=11 --expect tests.test_backfill=13` | OK |
+
+### Smoke tests (no Gemini key available)
+
+`GEMINI_API_KEY` is not set locally, so **no real Gemini call was made**. Two throwaway checks instead, both in separate Compose projects with their own ports and volumes, removed afterwards (`incident-platform-aitest`, `incident-platform-aismoke`); the main `incident-platform` stack and its data were not touched:
+
+1. **Gateway alone**: healthy; no Bearer key → 401; `gemini/*` routed to Gemini (500 "Missing Gemini API key"); `gpt-4o` → 400 (not routable); without `LITELLM_MASTER_KEY` the container exits with "refusing to start".
+2. **Full stack** (`--profile worker --profile ai`, `PROCESSOR_MODE=gemini`, fake model, no Gemini key): all five services healthy; a new incident's entry stayed pending (XPENDING 1, dead-letter 0, investigation 404), worker logged `processor unavailable … attempt not counted` every ~4 s (claim idle 3 s); the gateway log contained neither the test password nor the test e-mail. After restarting the worker with `AI_FALLBACK=placeholder`, the pending entry was reclaimed and stored as `COMPLETED` with `deterministic-placeholder-v1`; XPENDING 0.
+
+To run the real smoke test later (no key in any tracked file): put `PROCESSOR_MODE=gemini`, `GEMINI_MODEL`, `GEMINI_API_KEY` and `LITELLM_MASTER_KEY` in `infra/.env`, then `docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d --build --wait` and create an incident.
+
+### Notes and open points
+
+- **Gemini model ID**: no default is hard-coded. The model list could not be checked reliably (search results disagree), so `GEMINI_MODEL` must be set from https://ai.google.dev/gemini-api/docs/models.
+- **The main stack's worker** still runs the old image (placeholder). Rebuild with `--build` to pick up this change; the default mode remains placeholder, so behaviour does not change until `PROCESSOR_MODE=gemini`.
+- **Fake secrets in tests** (`AKIAIOSFODNN7EXAMPLE`, `AIza…`, `ghp_…`, `sk-proj-…`) are made-up sanitizer fixtures. GitHub push protection could flag some formats on a future push; if so, build them by string concatenation in the test.
+- A fallback investigation is final (one investigation per incident); it is not upgraded to an AI result later.
+- Next steps: real-key smoke test, prompt evaluation on real incidents, token/cost metrics, rate-limit cool-down.
+
 ## Pre-commit audit (before the initial commit)
 
 Date: 2026-12-08 · Status: **Audit complete. No secrets or generated files would be committed; all tests green. One commit blocker: git identity not set. No commit; no source or data changed.**

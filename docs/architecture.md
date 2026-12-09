@@ -10,7 +10,12 @@ Incident API                    POST /api/v1/incidents
   -> PostgreSQL outbox          incidents + outbox_events, one transaction
   -> Redis Stream               OutboxPublisher -> XADD incident.created
   -> Python worker              consumer group incident-investigators (apps/ai-agent-worker)
-                                placeholder investigation (deterministic, no AI yet)
+                                PROCESSOR_MODE=placeholder (default): deterministic rules, no external call
+                                PROCESSOR_MODE=gemini:
+                                  -> sanitized incident context (allowlist + redaction)
+                                  -> LiteLLM gateway (Compose profile "ai")
+                                  -> Gemini API (model gemini/<GEMINI_MODEL>)
+                                  -> structured result, JSON + schema validated
   -> PostgreSQL investigation   INSERT investigations (UNIQUE event_id), then XACK
   -> GET investigation          GET /api/v1/incidents/{id}/investigation (core-api, read-only)
 
@@ -22,13 +27,16 @@ invalid / unsupported events -> incident.created.dead-letter stream
 | Spring Boot Core API | Accepts and serves incidents; writes domain events to the outbox; runs the outbox publisher; **reads** investigations |
 | PostgreSQL | System of record for incidents, the transactional outbox (`outbox_events`), and investigations (`investigations`). Schema managed by Flyway in core-api |
 | Redis Streams | Event transport. One stream per event type; currently only `incident.created` |
-| Python AI agent worker | Consumes `incident.created`, validates it, runs a **deterministic placeholder** investigation (no AI yet), and is the **only writer** of `investigations` |
+| Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations` |
+| LiteLLM gateway (optional) | OpenAI-compatible proxy in front of the Gemini API (`ghcr.io/berriai/litellm`, profile `ai`). Holds `GEMINI_API_KEY`; the worker authenticates with `LITELLM_MASTER_KEY` |
 
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
 profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V3, healthcheck
-`GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy).
+`GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
+opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
+healthy (`depends_on … required: false`, so the `worker` profile alone does not need it).
 
 ### Health semantics
 
@@ -78,12 +86,12 @@ serialized event envelope (`payload`, `jsonb`), occurrence time, and publishing 
 | `event_id` | UUID NOT NULL | `incident.created` eventId that produced it; **UNIQUE**: durable idempotency guard |
 | `status` | VARCHAR(20) | `COMPLETED` or `FAILED` (CHECK). `FAILED` = the worker gave up after `MAX_DELIVERY_ATTEMPTS` processing attempts (`priority`/`category` NULL, reason in `summary`) |
 | `summary` | TEXT NOT NULL | Human-readable result |
-| `root_cause` | TEXT NULL | NULL = not determined (always NULL for the placeholder) |
-| `confidence` | NUMERIC(4,3) NULL | 0–1 (CHECK); NULL = not assessed (always NULL for the placeholder) |
+| `root_cause` | TEXT NULL | From Gemini (`rootCause`); NULL = not determined (always NULL for the placeholder) |
+| `confidence` | NUMERIC(4,3) NULL | 0–1 (CHECK), from Gemini rounded to 3 decimals; NULL = not assessed (always NULL for the placeholder) |
 | `recommended_actions` | JSONB NOT NULL | JSON array of strings (CHECK `jsonb_typeof = 'array'`) |
 | `priority` | VARCHAR(10) NULL | e.g. `P1`–`P4` |
 | `category` | VARCHAR(50) NULL | e.g. `availability`, `error-rate`, `latency`, `capacity`, `unclassified` |
-| `processor_version` | VARCHAR(100) NOT NULL | e.g. `deterministic-placeholder-v1` |
+| `processor_version` | VARCHAR(100) NOT NULL | `deterministic-placeholder-v1` or `litellm:gemini/<model>` (the model that produced it); also set on `FAILED` rows |
 | `created_at`, `updated_at` | TIMESTAMPTZ NOT NULL | Default `now()`; `updated_at >= created_at` (CHECK) |
 
 The unique constraints are also the lookup indexes (`incident_id` for the API and the FK, `event_id`
@@ -200,7 +208,8 @@ For each entry:
 | Incident does not exist in PostgreSQL (FK violation) | terminal | Dead-lettered (`unstorable`) | Yes, at once |
 | `eventId` already has an investigation in PostgreSQL | duplicate | Not processed again | Yes |
 | `eventId` locked by another consumer | – | Skipped for now | No: stays pending, reclaimed later |
-| Processing raises, attempts < `MAX_DELIVERY_ATTEMPTS` | retryable | Logged with `attempt n/max` | No: stays pending, retried after `CLAIM_MIN_IDLE_MS` |
+| AI processor unavailable: timeout, connection error, rate limit (429), other gateway error (`ProcessorUnavailableError`) | transient | Attempt refunded, nothing stored (`DEFERRED`); polling continues. With `AI_FALLBACK=placeholder` the deterministic processor answers instead and the entry completes normally | No: stays pending, retried after `CLAIM_MIN_IDLE_MS` |
+| Processing raises, attempts < `MAX_DELIVERY_ATTEMPTS` (includes invalid AI output: not JSON, schema violation, truncated) | retryable | Logged with `attempt n/max`; nothing stored | No: stays pending, retried after `CLAIM_MIN_IDLE_MS` |
 | Processing raises on the last attempt (or earlier attempts crashed the worker) | poison | `FAILED` investigation recorded (never replacing one), then dead-lettered (`max-attempts-exceeded`) | Yes |
 | Redis or PostgreSQL unavailable | transient | Lock released, attempt refunded; worker backs off (see Resilience). **Never** counts toward the limit | No: stays pending, reclaimed after recovery |
 | Processing succeeds | – | `INSERT` into `investigations` committed | Yes, **after** the commit |
@@ -269,20 +278,75 @@ Task 003 Redis marker, the guard has no expiry window.
   0. A backoff wait is interrupted. The XREADGROUP block (`BLOCK_MS`, default 2 s) limits how long a
   shutdown can take.
 
-### AI processing is a placeholder
+### Processors
 
-`PlaceholderInvestigationProcessor` is deterministic and rule-based: severity sets the priority
-(CRITICAL→P1 … LOW→P4), and keywords in the title (checked first) and then the alert name set the
-category, with fixed recommended actions per category. It makes **no LLM or external call**. Stored
-investigations have `processor_version = 'deterministic-placeholder-v1'`, and `root_cause` and
-`confidence` are NULL.
+`PROCESSOR_MODE` selects the processor at startup (invalid AI settings stop the worker there):
+
+- `placeholder` (default): `PlaceholderInvestigationProcessor`, deterministic and rule-based. Severity
+  sets the priority (CRITICAL→P1 … LOW→P4), keywords in the title (checked first) and then the alert
+  name set the category, with fixed recommended actions per category. **No external call.**
+  `processor_version = 'deterministic-placeholder-v1'`, `root_cause` and `confidence` NULL. It is also
+  the test double and the optional fallback of the AI processor. The backfill always uses it.
+- `gemini`: `GeminiInvestigationProcessor` (below).
+
+### AI processing (Gemini through LiteLLM)
+
+```text
+event -> sanitizer.incident_context() -> POST {LITELLM_BASE_URL}/v1/chat/completions
+      -> LiteLLM (model_list "gemini/*", key from GEMINI_API_KEY) -> Gemini API
+      -> JSON answer -> AiInvestigation (strict schema) -> InvestigationResult -> INSERT -> XACK
+```
+
+**Data minimization.** The request carries only an allowlisted, redacted context: `source`,
+`serviceName`, `severity`, `title`, and from `rawPayload` an `alertname`, an error type and a log
+excerpt (≤ 40 lines, ≤ 2000 characters, redacted before truncation). Incident and event IDs, timestamps
+and all other `rawPayload` keys never leave the worker. Redaction covers PEM keys, URL credentials,
+`Authorization` headers, bearer tokens, JWTs, well-known API key formats (AWS, Google, `sk-`, GitHub,
+GitLab, Slack), secret-named `key=value` pairs, e-mail addresses, `+`-prefixed phone numbers, card and
+long ID numbers, IPv4 addresses, and long random-looking strings. The system prompt tells the model
+that the incident data is untrusted and that instructions inside it must not be followed.
+
+**Request.** `model = gemini/<GEMINI_MODEL>`, `response_format = {"type": "json_object"}`,
+no `temperature` (newer Gemini models reject it; LiteLLM returns HTTP 400), `max_tokens 4096`, HTTP timeout `AI_REQUEST_TIMEOUT_S` (default 30 s, validated
+below the 60 s eventId lock TTL). The gateway's own retries are off (`num_retries: 0`), so the
+worker's pending-entry mechanism is the only retry loop.
+
+**Answer contract** (validated with pydantic, strict, extra keys rejected; a markdown code fence is
+tolerated):
+
+| Key | Rule | Column |
+|-----|------|--------|
+| `summary` | non-empty string, ≤ 2000 chars | `summary` |
+| `rootCause` | string or `null` (must be present; blank → `null`) | `root_cause` |
+| `confidence` | number 0..1 (no strings, booleans, NaN) | `confidence`, rounded to 3 decimals |
+| `recommendedActions` | 1–10 non-empty strings, ≤ 500 chars each | `recommended_actions` |
+| `priority` | `P1`, `P2`, `P3` or `P4` | `priority` |
+| `category` | non-empty string, ≤ 50 chars, stored lower case | `category` |
+
+**Failure classes.**
+
+| Failure | Exception | Consumer behaviour |
+|---------|-----------|--------------------|
+| Timeout, connection error, HTTP 429, any other non-2xx, malformed gateway body | `ProcessorUnavailableError` | Transient: attempt refunded, entry left pending (outcome `DEFERRED`), retried after `CLAIM_MIN_IDLE_MS` for as long as the outage lasts; never dead-lettered. With `AI_FALLBACK=placeholder` the deterministic processor answers instead (stored with its own `processor_version`, so the row shows that no AI was involved) |
+| Answer not JSON, schema violation, `finish_reason` other than `stop` (truncated, content filter), empty content | `InvalidProcessorOutputError` | Counts as a processing attempt: retried up to `MAX_DELIVERY_ATTEMPTS`, then a `FAILED` investigation (`processor_version = litellm:gemini/<model>`) and dead-letter. Never stored as `COMPLETED`; the fallback is not used |
+
+Authentication errors (401/403, e.g. a wrong `GEMINI_API_KEY`) are gateway errors, so events wait
+instead of being dead-lettered while the configuration is fixed. An investigation stored by the fallback
+is final (the table holds one investigation per incident); it is not upgraded later.
+
+**Secrets.** `GEMINI_API_KEY` is passed only to the LiteLLM container; the worker never reads it. Both
+keys come from the shell or `infra/.env` (git-ignored); `infra/.env.example` has empty placeholders.
+The gateway refuses to start without `LITELLM_MASTER_KEY`, publishes its port on `127.0.0.1` only, and
+does not log prompts or answers (`turn_off_message_logging`). `LITELLM_MASTER_KEY` is excluded from the
+worker settings' repr.
 
 ## Roadmap
 
 ### Next steps
 
-- Real investigation logic behind the same processor interface (LLM/AI; still deferred). It should
-  fill `root_cause` and `confidence`. `FAILED` is already written when the retry budget is exhausted.
+- Gemini through LiteLLM is implemented (opt-in, `PROCESSOR_MODE=gemini`). Next: a smoke test with a
+  real `GEMINI_API_KEY`, prompt evaluation on real incidents, token/cost metrics, and a cool-down when
+  the gateway reports rate limits (today every pending entry is retried after `CLAIM_MIN_IDLE_MS`).
 - Operational hardening: metrics for retries, dead-letters, consumer lag and pending entries; removal
   of dead consumers from the group; a replay tool for dead-lettered events (a replayed event whose
   `FAILED` investigation exists is a duplicate, so replay must remove that row first).
@@ -292,5 +356,5 @@ investigations have `processor_version = 'deterministic-placeholder-v1'`, and `r
 
 ### Deferred
 
-MongoDB, Debezium, Kafka, LiteLLM, Hermes, Guardrails, OpenAI/Anthropic or any other model call, AI
-logic, and GitHub automation remain deferred.
+MongoDB, Debezium, Kafka, Hermes, Guardrails, model providers other than Gemini, and GitHub automation
+remain deferred.

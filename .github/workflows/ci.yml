@@ -33,6 +33,9 @@ jobs:
       - name: Validate worker profile
         run: docker compose -f infra/docker-compose.yml --profile worker config -q
 
+      - name: Validate worker + ai profiles (LiteLLM gateway; no secrets needed to validate)
+        run: docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q
+
       - name: Default profile starts only postgres and redis
         run: |
           services="$(docker compose -f infra/docker-compose.yml config --services | sort | xargs)"
@@ -122,7 +125,7 @@ jobs:
       - name: Verify integration tests ran (none skipped)
         run: >-
           python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
-          --expect tests.test_persistence=10
+          --expect tests.test_persistence=11
           --expect tests.test_backfill=13
           test-results/junit.xml
 

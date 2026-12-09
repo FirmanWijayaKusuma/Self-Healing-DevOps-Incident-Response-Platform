@@ -5,10 +5,58 @@ Python worker that consumes `incident.created` events from Redis Streams (consum
 (`investigations`, created by core-api's Flyway migration V3). core-api serves it at
 `GET /api/v1/incidents/{id}/investigation`.
 
-> **AI processing is a placeholder.** `PlaceholderInvestigationProcessor` is deterministic and
-> rule-based (severity → priority; keywords in the title, then the alert name → category). It makes no
-> LLM or external calls. Stored rows have `processor_version = deterministic-placeholder-v1`, and
-> `root_cause` / `confidence` are NULL.
+Two processors, selected with `PROCESSOR_MODE`:
+
+| Mode | Processor | `processor_version` | `root_cause` / `confidence` |
+|------|-----------|---------------------|-----------------------------|
+| `placeholder` (default) | `PlaceholderInvestigationProcessor`: deterministic rules (severity → priority; keywords in the title, then the alert name → category), no external call. Also the test double and the optional AI fallback | `deterministic-placeholder-v1` | NULL (not assessed) |
+| `gemini` | `GeminiInvestigationProcessor`: sanitized context → LiteLLM gateway → Gemini → validated JSON | `litellm:gemini/<GEMINI_MODEL>` | set by the model |
+
+## AI processing (Gemini through LiteLLM)
+
+```text
+incident.created event
+   └─ sanitizer.incident_context()      allowlist + redaction + length limits (rawPayload never sent whole)
+        └─ POST {LITELLM_BASE_URL}/v1/chat/completions   Bearer LITELLM_MASTER_KEY, model gemini/<GEMINI_MODEL>,
+             │                                           response_format json_object, timeout AI_REQUEST_TIMEOUT_S
+             ├─ 200 + valid JSON matching the schema  → COMPLETED investigation → XACK
+             ├─ 200 but invalid JSON / schema / truncated / empty → InvalidProcessorOutputError:
+             │     counts as an attempt; retried up to MAX_DELIVERY_ATTEMPTS, then FAILED + dead-letter
+             └─ timeout, connection error, 429, other non-2xx → ProcessorUnavailableError:
+                   AI_FALLBACK=none        → entry left pending, attempt refunded, retried after CLAIM_MIN_IDLE_MS
+                   AI_FALLBACK=placeholder → the deterministic processor answers (its own processor_version)
+```
+
+**Sanitizer** (`agent_worker/sanitizer.py`). Only these fields are sent: `source`, `serviceName`,
+`severity`, `title`, and from `rawPayload` an `alertname`, an error type (`errorType`, `exceptionType`, …,
+also under `labels` / `error`), and a log excerpt (`logExcerpt`, `log`, `logs`, `stackTrace`, `message`;
+at most 40 lines and 2000 characters, redacted before it is cut). IDs, timestamps and every other
+`rawPayload` key stay in the worker. Every string is redacted: PEM keys, URL credentials, `Authorization`
+headers and bearer tokens, JWTs, AWS/Google/`sk-`/GitHub/GitLab/Slack keys, `key=value` pairs whose key
+names a password/secret/token/key/credential/cookie/session, e-mail addresses, phone numbers (`+…`), card
+and other long ID numbers, IPv4 addresses, and long random-looking strings. Markers: `[REDACTED]`,
+`[EMAIL]`, `[PHONE]`, `[NUMBER]`, `[IP]`.
+
+**Answer schema** (`AiInvestigation`, strict, extra keys rejected):
+
+```json
+{
+  "summary": "string (1-2000 chars)",
+  "rootCause": "string or null",
+  "confidence": "number 0..1",
+  "recommendedActions": ["1-10 non-empty strings"],
+  "priority": "P1|P2|P3|P4",
+  "category": "string (1-50 chars, stored lower case)"
+}
+```
+
+A markdown code fence around the JSON is tolerated. `confidence` is stored with 3 decimals
+(`NUMERIC(4,3)`).
+
+**Secrets.** The worker never sees `GEMINI_API_KEY`; only the LiteLLM container does. The worker uses
+`LITELLM_MASTER_KEY` (kept out of `Settings`' repr). The prompt and model answers are not logged by the
+gateway (`turn_off_message_logging`). The gateway's own retries are off (`num_retries: 0`): the
+worker's pending-entry mechanism is the only retry loop.
 
 ## How it consumes
 
@@ -24,6 +72,7 @@ incident.created stream
              ├─ processor raises, attempt < MAX_DELIVERY_ATTEMPTS → leave pending (retried later)
              ├─ processor raises on the last attempt → FAILED investigation       (ON CONFLICT DO NOTHING)
              │                                        + dead-letter + XACK
+             ├─ AI gateway unavailable (timeout, 429, 5xx) → refund attempt, leave pending (DEFERRED)
              ├─ Redis/PostgreSQL unavailable → refund attempt, leave pending, back off (never dead-lettered)
              ├─ incident row missing (FK violation) → dead-letter + XACK          (terminal)
              └─ success → INSERT investigations ... ON CONFLICT DO NOTHING; COMMIT; then XACK
@@ -93,6 +142,14 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `RECONNECT_MAX_ATTEMPTS` | `10` (applies to Redis and PostgreSQL) |
 | `RECONNECT_INITIAL_DELAY_S` / `RECONNECT_MAX_DELAY_S` | `1` / `30` |
 | `LOG_LEVEL` | `INFO` |
+| `PROCESSOR_MODE` | `placeholder` (`placeholder` or `gemini`) |
+| `GEMINI_MODEL` | – (required for `gemini`; model ID, sent as `gemini/<id>`; a `gemini/` prefix is accepted) |
+| `LITELLM_BASE_URL` | `http://localhost:4000` (Compose: `http://litellm:4000`) |
+| `LITELLM_MASTER_KEY` | – (required for `gemini`) |
+| `AI_REQUEST_TIMEOUT_S` | `30` (must be below `LOCK_TTL_MS`) |
+| `AI_FALLBACK` | `none` (`none` or `placeholder`; only used when the gateway is unavailable, never for invalid answers) |
+
+Invalid AI settings (unknown mode, missing model or key, timeout ≥ lock TTL) stop the worker at startup.
 
 The old `REDIS_RECONNECT_*` names are still accepted as fallbacks. `PROCESSED_TTL_SECONDS` was removed
 together with the Redis processed marker.
@@ -113,6 +170,15 @@ Or in Docker (Compose profile `worker` starts PostgreSQL, Redis, core-api and th
 ```sh
 docker compose -f infra/docker-compose.yml --profile worker up -d --build --wait
 ```
+
+With Gemini (set `PROCESSOR_MODE=gemini`, `GEMINI_MODEL`, `GEMINI_API_KEY`, `LITELLM_MASTER_KEY` in
+`infra/.env`, which git ignores, or in the shell):
+
+```sh
+docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d --build --wait
+```
+
+A worker running on the host reaches that gateway at `LITELLM_BASE_URL=http://localhost:4000`.
 
 Inspect results:
 
@@ -136,8 +202,8 @@ python -m agent_worker.backfill --apply    # create the missing investigations
 
 - **Dry-run** prints how many incidents have no investigation and lists ID, service, severity and
   `created_at`. It writes nothing.
-- **`--apply`** processes only incidents without an investigation. It uses the same
-  `deterministic-placeholder-v1` processor and `PostgresInvestigationRepository.save()` as the worker
+- **`--apply`** processes only incidents without an investigation. It always uses the
+  `deterministic-placeholder-v1` processor (never Gemini, whatever `PROCESSOR_MODE` says) and `PostgresInvestigationRepository.save()` as the worker
   (`INSERT ... ON CONFLICT DO NOTHING`), so an existing investigation is never overwritten.
 - **Synthetic `event_id`**: `uuid5(19bbb7b0-6502-59cf-a32c-1aba8d636357, incident_id)`. It is stable, so
   re-running creates no duplicates, and it never collides with real outbox event IDs (UUID4).
@@ -159,3 +225,9 @@ repository with the same uniqueness rules. `tests/test_persistence.py` runs the 
 against a Testcontainers PostgreSQL 17 with core-api's Flyway scripts applied; `tests/test_backfill.py`
 does the same for the backfill command. `tests/test_poison_events.py` covers the retry limit and
 poison-event handling. Both are skipped when Docker is not available (CI fails on that).
+
+`tests/test_sanitizer.py` checks that credentials and personal data never reach the LLM context.
+`tests/test_ai_processor.py` mocks LiteLLM with `httpx.MockTransport` (no API key, no network): the exact
+request body, valid answers stored as `COMPLETED`, invalid answers not acknowledged, timeouts / rate
+limits / gateway errors left pending without using up attempts, the placeholder fallback, and the AI
+settings validation.

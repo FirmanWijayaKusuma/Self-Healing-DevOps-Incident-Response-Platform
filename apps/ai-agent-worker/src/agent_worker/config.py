@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from psycopg.conninfo import make_conninfo
+
+PROCESSOR_MODES = ("placeholder", "gemini")
+AI_FALLBACKS = ("none", "placeholder")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,17 @@ class Settings:
     reconnect_initial_delay_s: float = 1.0
     reconnect_max_delay_s: float = 30.0
     log_level: str = "INFO"
+    # placeholder: deterministic rules (default). gemini: Gemini through the LiteLLM gateway.
+    processor_mode: str = "placeholder"
+    # Gemini model ID, sent to LiteLLM as gemini/<id>. Required in gemini mode; a "gemini/" prefix is accepted.
+    gemini_model: str = ""
+    litellm_base_url: str = "http://localhost:4000"
+    litellm_master_key: str = field(default="", repr=False)
+    # One LLM request; must stay below the eventId lock TTL so a slow call cannot outlive the lock.
+    ai_request_timeout_s: float = 30.0
+    # none: LiteLLM/Gemini unavailable -> entry stays pending and is retried.
+    # placeholder: LiteLLM/Gemini unavailable -> the deterministic processor answers instead.
+    ai_fallback: str = "none"
 
     def __post_init__(self) -> None:
         for name in ("redis_port", "postgres_port", "postgres_connect_timeout_s", "batch_size", "block_ms",
@@ -54,6 +70,26 @@ class Settings:
                      "consumer_group", "consumer_name", "dead_letter_stream", "key_prefix"):
             if not getattr(self, name).strip():
                 raise ValueError(f"{name} must not be blank")
+        if self.processor_mode not in PROCESSOR_MODES:
+            raise ValueError(f"processor_mode must be one of {PROCESSOR_MODES}, got '{self.processor_mode}'")
+        if self.ai_fallback not in AI_FALLBACKS:
+            raise ValueError(f"ai_fallback must be one of {AI_FALLBACKS}, got '{self.ai_fallback}'")
+        if self.processor_mode == "gemini":
+            self._validate_gemini()
+
+    def _validate_gemini(self) -> None:
+        model_id = self.gemini_model.removeprefix("gemini/")
+        object.__setattr__(self, "gemini_model", model_id)  # frozen dataclass: normalize once
+        if not _MODEL_ID.fullmatch(model_id):
+            raise ValueError("GEMINI_MODEL must be set to a Gemini model ID (letters, digits, '.', '_', '-') "
+                             f"when PROCESSOR_MODE=gemini, got '{model_id}'")
+        if not self.litellm_base_url.startswith(("http://", "https://")):
+            raise ValueError(f"LITELLM_BASE_URL must be an http(s) URL, got '{self.litellm_base_url}'")
+        if not self.litellm_master_key.strip():
+            raise ValueError("LITELLM_MASTER_KEY must be set when PROCESSOR_MODE=gemini")
+        if not 0 < self.ai_request_timeout_s < self.lock_ttl_ms / 1000:
+            raise ValueError(f"ai_request_timeout_s must be > 0 and below the lock TTL "
+                             f"({self.lock_ttl_ms / 1000:g}s), got {self.ai_request_timeout_s}")
 
     @property
     def socket_timeout_s(self) -> float:
@@ -103,4 +139,10 @@ class Settings:
                 get("RECONNECT_INITIAL_DELAY_S", get("REDIS_RECONNECT_INITIAL_DELAY_S", "1"))),
             reconnect_max_delay_s=float(get("RECONNECT_MAX_DELAY_S", get("REDIS_RECONNECT_MAX_DELAY_S", "30"))),
             log_level=get("LOG_LEVEL", "INFO").upper(),
+            processor_mode=get("PROCESSOR_MODE", "placeholder").lower(),
+            gemini_model=get("GEMINI_MODEL", ""),
+            litellm_base_url=get("LITELLM_BASE_URL", "http://localhost:4000"),
+            litellm_master_key=env.get("LITELLM_MASTER_KEY", ""),
+            ai_request_timeout_s=float(get("AI_REQUEST_TIMEOUT_S", "30")),
+            ai_fallback=get("AI_FALLBACK", "none").lower(),
         )

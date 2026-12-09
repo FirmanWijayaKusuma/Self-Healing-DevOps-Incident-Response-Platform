@@ -5,13 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-agent-worker"
 version = "0.1.0"
-description = "Consumes incident.created events from Redis Streams and stores (placeholder) investigations in PostgreSQL"
+description = "Consumes incident.created events from Redis Streams and stores investigations (deterministic or Gemini via LiteLLM) in PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "redis>=5.2",
     "pydantic>=2.10",
     "psycopg[binary,pool]>=3.2",
+    "httpx>=0.28",
 ]
 
 [project.optional-dependencies]

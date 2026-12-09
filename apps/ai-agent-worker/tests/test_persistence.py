@@ -23,7 +23,8 @@ from agent_worker.persistence import (
     UnstorableInvestigationError,
     build_pool,
 )
-from agent_worker.processor import PROCESSOR_NAME
+from agent_worker.models import Severity
+from agent_worker.processor import PROCESSOR_NAME, InvestigationResult
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "core-api" / "src" / "main" / "resources" / "db" / "migration"
 
@@ -147,6 +148,21 @@ def test_confidence_and_root_cause_round_trip(settings, repository):
 
     [row] = _rows(settings.postgres_conninfo, incident_id)
     assert row[3:5] == ("disk full", Decimal("0.875"))
+
+
+def test_gemini_result_is_stored_with_model_version_root_cause_and_confidence(settings, repository):
+    incident_id = _insert_incident(settings.postgres_conninfo)
+    result = InvestigationResult(
+        event_id=uuid.uuid4(), incident_id=incident_id, service_name="checkout", severity=Severity.HIGH,
+        priority="P1", category="dependency", summary="Checkout 5xx: orders database rejects connections",
+        recommended_actions=("Roll back the deployment",), root_cause="connection pool exhausted",
+        confidence=0.8567, processor="litellm:gemini/gemini-test-flash", ai_generated=True)
+
+    assert repository.save(InvestigationRecord.completed(result)) is SaveResult.CREATED
+
+    [row] = _rows(settings.postgres_conninfo, incident_id)
+    assert row[1:9] == ("COMPLETED", result.summary, "connection pool exhausted", Decimal("0.857"),
+                        ["Roll back the deployment"], "P1", "dependency", "litellm:gemini/gemini-test-flash")
 
 
 def test_duplicate_event_id_does_not_create_a_second_investigation(settings, repository):
