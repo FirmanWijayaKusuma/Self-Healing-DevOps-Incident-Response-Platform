@@ -119,14 +119,22 @@ jobs:
 
       # tests/test_persistence.py applies core-api's Flyway scripts (apps/core-api/.../db/migration)
       # to a Testcontainers PostgreSQL, so the worker is tested against the real schema.
+      # No real Gemini call is possible: the workflow has no secrets, the variables below are forced empty /
+      # placeholder, and tests/conftest.py refuses every real HTTP request made through httpx
+      # (LiteLLM is mocked with httpx.MockTransport).
       - name: python -m pytest
+        env:
+          PROCESSOR_MODE: placeholder
+          GEMINI_API_KEY: ""
+          LITELLM_MASTER_KEY: ""
         run: python -m pytest --junitxml=test-results/junit.xml
 
-      - name: Verify integration tests ran (none skipped)
+      - name: Verify integration and AI safety tests ran (none skipped)
         run: >-
           python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
           --expect tests.test_persistence=11
           --expect tests.test_backfill=13
+          --expect tests.test_ai_eval=34
           test-results/junit.xml
 
       - name: Upload test report

@@ -50,6 +50,22 @@ def new_incident_envelope(**payload_overrides: Any) -> dict[str, Any]:
     return envelope
 
 
+class RealNetworkCallError(AssertionError):
+    """A test tried to reach a real LiteLLM gateway / Gemini."""
+
+
+@pytest.fixture(autouse=True)
+def _no_real_llm_calls(monkeypatch):
+    """Every test: real HTTP through httpx is refused (LiteLLM must be mocked with httpx.MockTransport).
+    Guarantees that neither CI nor a local run with GEMINI_API_KEY set can call Gemini."""
+    import httpx
+
+    def refuse(self, request):
+        raise RealNetworkCallError(f"real HTTP call attempted in a test: {request.method} {request.url.host}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+
+
 @pytest.fixture
 def envelope() -> dict[str, Any]:
     return make_envelope()

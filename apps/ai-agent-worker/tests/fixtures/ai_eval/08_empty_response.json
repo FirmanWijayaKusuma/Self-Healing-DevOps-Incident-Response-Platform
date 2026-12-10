@@ -1,0 +1,12 @@
+{
+  "description": "Gemini answers with empty content: invalid output (not acked, never COMPLETED).",
+  "incident": {
+    "source": "prometheus",
+    "serviceName": "checkout",
+    "severity": "HIGH",
+    "title": "Checkout latency high",
+    "rawPayload": {"alertname": "HighLatency"}
+  },
+  "model_response": {"content": "   "},
+  "expect": {"outcome": "invalid_output", "error_contains": "no content"}
+}

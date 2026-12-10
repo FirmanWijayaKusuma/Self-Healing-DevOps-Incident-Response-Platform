@@ -103,11 +103,20 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d -
 | `AI_FALLBACK` | `none` | `none`: while LiteLLM/Gemini is unavailable, entries stay pending and are retried. `placeholder`: the deterministic processor answers instead |
 
 What leaves the worker: only an allowlisted, redacted context (`source`, `serviceName`, `severity`,
-`title`, `alertname`, error type, a log excerpt of at most 40 lines / 2000 characters). `rawPayload`
-is never sent whole; credentials, tokens, keys, e-mail addresses, phone/card/ID numbers and IP addresses
-are replaced by markers. Gemini must answer with JSON (`summary`, `rootCause`, `confidence` 0–1,
-`recommendedActions`, `priority` P1–P4, `category`), which is validated before anything is stored.
-Details: [`docs/architecture.md`](docs/architecture.md#ai-processing-gemini-through-litellm).
+`title`, `alertname`, error type, a log excerpt of the first 20 + last 20 lines, at most 3000
+characters; the whole context at most 4000 characters). `rawPayload` is never sent whole (and a payload
+over 1 MiB contributes no log at all); credentials, tokens, keys, private-key blocks, e-mail addresses,
+phone/card/ID numbers and IP addresses are replaced by markers. Truncation is deterministic and the
+context lists which fields were cut.
+
+AI safety: incident content is treated as untrusted data. Prompt-injection phrases and chat-role tags
+are replaced by `[FILTERED]`; the system prompt is static (no incident data, keys or internal details);
+the data goes inside one `<incident_data>` block whose delimiters cannot be forged from the data. Gemini
+must answer with JSON (`summary`, `rootCause`, `confidence` 0–1, `recommendedActions` (strings),
+`priority` P1–P4, `category`), validated strictly (extra or duplicate keys, prose around a code fence,
+or an echoed system prompt are rejected) before anything is stored. Invalid output is never stored as
+`COMPLETED`. Prompts and answers are never logged. Details:
+[`docs/architecture.md`](docs/architecture.md#ai-safety).
 
 Worker retry settings in Compose: `WORKER_MAX_DELIVERY_ATTEMPTS` (default 5) and
 `WORKER_CLAIM_MIN_IDLE_MS` (default 30000, the wait before a failed entry is retried). With the
@@ -297,9 +306,12 @@ What the suites cover:
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (183 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (275 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
-  with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed);
+  with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
+  (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
+  injection, fake credentials, PII, long log, oversized payload, invalid/empty/leaking model answers);
+  an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
   `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
 
@@ -324,7 +336,9 @@ passing green with skipped integration tests. When adding integration tests, rai
 `ci.yml`. Test reports are uploaded as artifacts when a job fails.
 
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
-no secrets (no Gemini key: LiteLLM is mocked in the tests); test databases are throwaway containers.
+no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
+`LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
+throwaway containers. The Python report check also expects `tests.test_ai_eval=34`.
 
 Run the same checks locally (from the repo root, after the tests above):
 

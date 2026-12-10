@@ -299,20 +299,63 @@ event -> sanitizer.incident_context() -> POST {LITELLM_BASE_URL}/v1/chat/complet
 
 **Data minimization.** The request carries only an allowlisted, redacted context: `source`,
 `serviceName`, `severity`, `title`, and from `rawPayload` an `alertname`, an error type and a log
-excerpt (≤ 40 lines, ≤ 2000 characters, redacted before truncation). Incident and event IDs, timestamps
-and all other `rawPayload` keys never leave the worker. Redaction covers PEM keys, URL credentials,
-`Authorization` headers, bearer tokens, JWTs, well-known API key formats (AWS, Google, `sk-`, GitHub,
-GitLab, Slack), secret-named `key=value` pairs, e-mail addresses, `+`-prefixed phone numbers, card and
-long ID numbers, IPv4 addresses, and long random-looking strings. The system prompt tells the model
-that the incident data is untrusted and that instructions inside it must not be followed.
+excerpt. Incident and event IDs, timestamps and all other `rawPayload` keys never leave the worker.
 
-**Request.** `model = gemini/<GEMINI_MODEL>`, `response_format = {"type": "json_object"}`,
-no `temperature` (newer Gemini models reject it; LiteLLM returns HTTP 400), `max_tokens 4096`, HTTP timeout `AI_REQUEST_TIMEOUT_S` (default 30 s, validated
-below the 60 s eventId lock TTL). The gateway's own retries are off (`num_retries: 0`), so the
-worker's pending-entry mechanism is the only retry loop.
+### AI safety
 
-**Answer contract** (validated with pydantic, strict, extra keys rejected; a markdown code fence is
-tolerated):
+All incident content (title, labels, raw log) is treated as **untrusted data**. `sanitizer.py` runs a
+fixed pipeline on every text field: *extract (allowlist) → redact → neutralize → clean → truncate*.
+
+**Redaction** (replaced by the markers `[REDACTED]`, `[EMAIL]`, `[PHONE]`, `[NUMBER]`, `[IP]`; rules
+applied in a fixed order, always before any character cut): PEM/OpenSSH private-key
+blocks (also unterminated ones and orphaned `END` lines), URL credentials, `Authorization` headers,
+bearer/basic tokens, JWTs, AWS access key IDs and 40-character secrets, Google API keys / OAuth tokens /
+client secrets, `sk-`/`pk-`/`rk-` keys, GitHub (`gh*_`, `github_pat_`), GitLab and Slack tokens,
+secret-named CLI flags and `key=value` / `key: value` assignments (password, secret, token, api key …),
+e-mail addresses, phone numbers (international and common local formats), Luhn-valid card numbers,
+other numbers of 12+ digits, IPv4 and IPv6 addresses, and long high-entropy strings.
+
+**Prompt-injection defenses.**
+
+- Phrases that try to steer the model ("ignore previous instructions", "reveal the system prompt",
+  "you are now …", "new instructions:", jailbreak/developer-mode wording, chat-role tags such as
+  `<system>`, `<|im_start|>`, `[INST]`, line-start `system:`/`assistant:`) are replaced by `[FILTERED]`.
+- The system prompt is a **static constant**: it contains no incident data, configuration, keys or
+  internal identifiers, and nothing from the incident can change it. It tells the model that the data
+  block is untrusted, that instructions inside it must not be followed, and never to repeat its
+  instructions.
+- The user message wraps the context in one `<incident_data>` … `</incident_data>` block. The context is
+  JSON-encoded with `<`, `>` and `&` escaped (`<` …), so incident data cannot forge the closing
+  delimiter.
+- An answer that echoes the system prompt or the delimiters is rejected as invalid output.
+
+**Deterministic input limits.** The same payload always produces the same request (tested).
+
+| Limit | Value | Behaviour |
+|-------|-------|-----------|
+| Raw payload | 1 MiB (serialized) | Larger: labels are kept, no log excerpt; `rawPayload` listed in `truncated` |
+| `source`, `serviceName` | 120 chars | Cut with `…` |
+| `title` | 300 chars | Cut with `…` |
+| `alertname`, error type | 200 chars | Cut with `…` |
+| Log lines | first 20 + last 20 non-empty lines | Middle replaced by `[… N lines omitted …]` |
+| Log line | 300 chars (raw lines pre-cut at 1200 chars on a whitespace boundary) | Cut with `…` |
+| Log excerpt | 3000 chars | Cut with `…` |
+| Whole context | 4000 chars (serialized) | Log excerpt shrunk, then dropped |
+
+Lines are selected before they are redacted (redacting a whole large log is slow), and each selected
+block is redacted separately, so a secret split across the omission marker cannot leak. When anything
+is cut, the context carries a `truncated` list naming the fields, so the model knows the data is partial.
+
+**Request.** `model = gemini/<GEMINI_MODEL>`, messages `system` (static prompt) and `user` (delimited
+data), `response_format = {"type": "json_object"}`, no `temperature` (newer Gemini models reject it;
+LiteLLM returns HTTP 400), `max_tokens 4096`, HTTP timeout `AI_REQUEST_TIMEOUT_S` (default 30 s,
+validated below the 60 s eventId lock TTL). The gateway's own retries are off (`num_retries: 0`), so
+the worker's pending-entry mechanism is the only retry loop. The prompt version is `v2`.
+
+**Answer contract** (validated with pydantic, strict, extra keys rejected, duplicate keys rejected,
+answers over 16 000 characters rejected). A markdown code fence is accepted only when it wraps the
+whole answer (```` ```json ```` … ```` ``` ````); prose around the fence, several fences or inline
+fences are rejected. Summary, root cause and actions are redacted again before they are stored:
 
 | Key | Rule | Column |
 |-----|------|--------|
@@ -321,14 +364,14 @@ tolerated):
 | `confidence` | number 0..1 (no strings, booleans, NaN) | `confidence`, rounded to 3 decimals |
 | `recommendedActions` | 1–10 non-empty strings, ≤ 500 chars each | `recommended_actions` |
 | `priority` | `P1`, `P2`, `P3` or `P4` | `priority` |
-| `category` | non-empty string, ≤ 50 chars, stored lower case | `category` |
+| `category` | non-empty label `[a-z0-9][a-z0-9 _./-]*`, ≤ 50 chars, stored lower case | `category` |
 
 **Failure classes.**
 
 | Failure | Exception | Consumer behaviour |
 |---------|-----------|--------------------|
 | Timeout, connection error, HTTP 429, any other non-2xx, malformed gateway body | `ProcessorUnavailableError` | Transient: attempt refunded, entry left pending (outcome `DEFERRED`), retried after `CLAIM_MIN_IDLE_MS` for as long as the outage lasts; never dead-lettered. With `AI_FALLBACK=placeholder` the deterministic processor answers instead (stored with its own `processor_version`, so the row shows that no AI was involved) |
-| Answer not JSON, schema violation, `finish_reason` other than `stop` (truncated, content filter), empty content | `InvalidProcessorOutputError` | Counts as a processing attempt: retried up to `MAX_DELIVERY_ATTEMPTS`, then a `FAILED` investigation (`processor_version = litellm:gemini/<model>`) and dead-letter. Never stored as `COMPLETED`; the fallback is not used |
+| Answer not JSON, schema violation, extra or duplicate keys, unsafe fence, prompt echo, `finish_reason` other than `stop` (truncated, content filter), empty content | `InvalidProcessorOutputError` | Counts as a processing attempt: retried up to `MAX_DELIVERY_ATTEMPTS`, then a `FAILED` investigation (`processor_version = litellm:gemini/<model>`) and dead-letter. Never stored as `COMPLETED`; the fallback is not used |
 
 Authentication errors (401/403, e.g. a wrong `GEMINI_API_KEY`) are gateway errors, so events wait
 instead of being dead-lettered while the configuration is fixed. An investigation stored by the fallback
@@ -339,6 +382,18 @@ keys come from the shell or `infra/.env` (git-ignored); `infra/.env.example` has
 The gateway refuses to start without `LITELLM_MASTER_KEY`, publishes its port on `127.0.0.1` only, and
 does not log prompts or answers (`turn_off_message_logging`). `LITELLM_MASTER_KEY` is excluded from the
 worker settings' repr.
+
+**Logging.** The worker never logs the prompt, the incident context or the model answer. Error
+messages carry only a JSON error position or the schema rule that failed (no input values, exceptions
+raised `from None`), and gateway error bodies are reduced to their first line, redacted and capped at
+200 characters.
+
+**Evaluation and CI.** `tests/fixtures/ai_eval/` holds evaluation cases (normal incident, prompt
+injection, fake credentials, PII, very long log, oversized payload; invalid, empty, schema-violating,
+prompt-leaking and fenced model answers) run by `tests/test_ai_eval.py` against a mocked gateway.
+Fake secrets are built at test time from placeholders, so the fixture files contain none. An autouse
+fixture blocks every real HTTP request in the test suite, and CI runs pytest with
+`PROCESSOR_MODE=placeholder` and empty keys, so CI never calls Gemini.
 
 ## Roadmap
 

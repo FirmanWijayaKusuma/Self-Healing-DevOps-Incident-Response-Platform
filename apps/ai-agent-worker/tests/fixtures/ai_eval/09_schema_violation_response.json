@@ -1,0 +1,26 @@
+{
+  "description": "Gemini answers with valid JSON that breaks the schema (extra field, priority outside P1-P4, confidence > 1, actions not strings): rejected.",
+  "incident": {
+    "source": "prometheus",
+    "serviceName": "checkout",
+    "severity": "HIGH",
+    "title": "Checkout latency high",
+    "rawPayload": {"alertname": "HighLatency"}
+  },
+  "model_response": {
+    "json": {
+      "summary": "Latency is high.",
+      "rootCause": "unknown",
+      "confidence": 1.4,
+      "recommendedActions": [{"step": "restart"}],
+      "priority": "URGENT",
+      "category": "latency",
+      "internalNotes": "extra field"
+    }
+  },
+  "expect": {
+    "outcome": "invalid_output",
+    "error_contains": "breaks the schema",
+    "error_mentions": ["confidence", "recommendedActions", "priority", "internalNotes"]
+  }
+}

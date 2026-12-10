@@ -1,0 +1,32 @@
+{
+  "description": "Very long log (5000 lines, one 10 000-char line) and a 1000-char title: deterministic head/tail excerpt, every cut marked, request size bounded.",
+  "incident": {
+    "source": "fluentbit",
+    "serviceName": "search",
+    "severity": "LOW",
+    "title": "{{REPEAT:Slow queries in search index rebuild :40}}",
+    "rawPayload": {"alertname": "SlowQueries"}
+  },
+  "generate": {
+    "log_lines": {"template": "2026-12-10T10:{i:05d} WARN slow query took {i}ms on shard {i}", "count": 5000},
+    "long_line_at": 2,
+    "long_line_chars": 10000
+  },
+  "model_response": {
+    "json": {
+      "summary": "The search index rebuild produces slow queries.",
+      "rootCause": "Index rebuild competes with query traffic",
+      "confidence": 0.55,
+      "recommendedActions": ["Throttle the index rebuild"],
+      "priority": "P4",
+      "category": "latency"
+    }
+  },
+  "expect": {
+    "outcome": "completed",
+    "truncated": ["title", "logExcerpt"],
+    "context_must_contain": ["slow query took 0ms", "slow query took 4999ms", "lines omitted"],
+    "max_user_message_chars": 4500,
+    "result": {"priority": "P4", "category": "latency"}
+  }
+}

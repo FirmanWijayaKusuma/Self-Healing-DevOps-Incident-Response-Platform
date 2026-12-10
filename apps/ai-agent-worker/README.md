@@ -16,7 +16,7 @@ Two processors, selected with `PROCESSOR_MODE`:
 
 ```text
 incident.created event
-   └─ sanitizer.incident_context()      allowlist + redaction + length limits (rawPayload never sent whole)
+   └─ sanitizer.incident_context()      allowlist + redaction + injection filter + deterministic limits
         └─ POST {LITELLM_BASE_URL}/v1/chat/completions   Bearer LITELLM_MASTER_KEY, model gemini/<GEMINI_MODEL>,
              │                                           response_format json_object, timeout AI_REQUEST_TIMEOUT_S
              ├─ 200 + valid JSON matching the schema  → COMPLETED investigation → XACK
@@ -30,14 +30,44 @@ incident.created event
 **Sanitizer** (`agent_worker/sanitizer.py`). Only these fields are sent: `source`, `serviceName`,
 `severity`, `title`, and from `rawPayload` an `alertname`, an error type (`errorType`, `exceptionType`, …,
 also under `labels` / `error`), and a log excerpt (`logExcerpt`, `log`, `logs`, `stackTrace`, `message`;
-at most 40 lines and 2000 characters, redacted before it is cut). IDs, timestamps and every other
-`rawPayload` key stay in the worker. Every string is redacted: PEM keys, URL credentials, `Authorization`
-headers and bearer tokens, JWTs, AWS/Google/`sk-`/GitHub/GitLab/Slack keys, `key=value` pairs whose key
-names a password/secret/token/key/credential/cookie/session, e-mail addresses, phone numbers (`+…`), card
-and other long ID numbers, IPv4 addresses, and long random-looking strings. Markers: `[REDACTED]`,
-`[EMAIL]`, `[PHONE]`, `[NUMBER]`, `[IP]`.
+see limits below). IDs, timestamps and every other `rawPayload` key stay in the worker.
 
-**Answer schema** (`AiInvestigation`, strict, extra keys rejected):
+Pipeline per string: *extract → redact → neutralize → clean → truncate*.
+
+- **Redact**: PEM/OpenSSH private-key blocks (also unterminated, and orphaned `END` lines), URL
+  credentials, `Authorization` headers and bearer/basic tokens, JWTs, AWS key IDs and secrets,
+  Google API keys / OAuth tokens / client secrets, `sk-`/GitHub/GitLab/Slack tokens, secret-named CLI
+  flags and `key=value` / `key: value` pairs (password, secret, token, key, credential, cookie,
+  session …), e-mail addresses, phone numbers (international and local formats), Luhn-valid card
+  numbers and other long ID numbers, IPv4/IPv6 addresses, and long random-looking strings. Markers:
+  `[REDACTED]`, `[EMAIL]`, `[PHONE]`, `[NUMBER]`, `[IP]`.
+- **Neutralize**: prompt-injection phrases ("ignore previous instructions", "reveal the system
+  prompt", "you are now", "new instructions:", jailbreak/developer mode) and chat-role or delimiter
+  tags (`<system>`, `</incident_data>`, `<|…|>`, `[INST]`, line-start `system:`) → `[FILTERED]`.
+- **Clean**: control characters → space.
+- **Truncate** (deterministic; every cut is visible as `…` or `[… N lines omitted …]`, and the field
+  is named in the context's `truncated` list):
+
+| Constant | Value | Applies to |
+|----------|-------|------------|
+| `MAX_RAW_PAYLOAD_BYTES` | 1 MiB | serialized `rawPayload`; larger → labels only, no log excerpt |
+| `MAX_SHORT_TEXT` | 120 | `source`, `serviceName` |
+| `MAX_TITLE` | 300 | `title` |
+| `MAX_LABEL` | 200 | `alertname`, error type |
+| `LOG_HEAD_LINES` / `LOG_TAIL_LINES` | 20 / 20 | non-empty log lines kept from start / end |
+| `MAX_LOG_LINE_CHARS` | 300 | each log line (raw lines pre-cut at 1200 on a whitespace boundary) |
+| `MAX_LOG_CHARS` | 3000 | log excerpt |
+| `MAX_CONTEXT_CHARS` | 4000 | whole context as compact JSON; the log excerpt is shrunk, then dropped |
+
+Head and tail lines are selected before redaction (fast on large logs) and redacted as separate blocks,
+so a secret split by the omission marker cannot leak.
+
+**Prompt** (`PROMPT_VERSION = "v2"`). The system prompt is a static constant with no incident data,
+settings or keys; it declares the data untrusted and tells the model never to repeat its instructions.
+The user message puts the context in one `<incident_data>` … `</incident_data>` block, JSON-encoded
+with `<`, `>`, `&` escaped, so the data cannot close the block.
+
+**Answer schema** (`AiInvestigation`, strict, extra and duplicate keys rejected, at most 16 000 characters):
 
 ```json
 {
@@ -46,12 +76,15 @@ and other long ID numbers, IPv4 addresses, and long random-looking strings. Mark
   "confidence": "number 0..1",
   "recommendedActions": ["1-10 non-empty strings"],
   "priority": "P1|P2|P3|P4",
-  "category": "string (1-50 chars, stored lower case)"
+  "category": "label [a-z0-9][a-z0-9 _./-]* (1-50 chars, stored lower case)"
 }
 ```
 
-A markdown code fence around the JSON is tolerated. `confidence` is stored with 3 decimals
-(`NUMERIC(4,3)`).
+A markdown code fence is accepted only when it wraps the whole answer; prose around it, several fences
+or an inline fence are rejected, as is an answer that echoes the system prompt or the delimiters.
+Summary, root cause and actions are redacted again before they are stored. `confidence` is stored with
+3 decimals (`NUMERIC(4,3)`). Error messages contain only a JSON position or the failed schema rule,
+never the answer; prompts and answers are never logged by the worker.
 
 **Secrets.** The worker never sees `GEMINI_API_KEY`; only the LiteLLM container does. The worker uses
 `LITELLM_MASTER_KEY` (kept out of `Settings`' repr). The prompt and model answers are not logged by the
@@ -231,3 +264,10 @@ poison-event handling. Both are skipped when Docker is not available (CI fails o
 request body, valid answers stored as `COMPLETED`, invalid answers not acknowledged, timeouts / rate
 limits / gateway errors left pending without using up attempts, the placeholder fallback, and the AI
 settings validation.
+
+`tests/test_ai_eval.py` runs the evaluation fixtures in `tests/fixtures/ai_eval/*.json`: incidents
+(normal, prompt injection, fake credentials, PII, very long log, oversized payload) and model answers
+(invalid JSON, empty, schema violation, prompt leak, fenced answer containing a secret). Each fixture
+states the expected outcome, what the request must and must not contain, and the stored result. Fake
+secrets are written as `{{FAKE_*}}` placeholders and expanded at test time, so the fixture files hold
+none. `tests/conftest.py` blocks all real HTTP transports, so the suite can never call Gemini.

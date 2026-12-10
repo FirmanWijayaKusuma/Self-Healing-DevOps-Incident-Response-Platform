@@ -1,0 +1,21 @@
+{
+  "description": "A successful injection makes Gemini repeat its instructions: the answer is rejected as invalid output.",
+  "incident": {
+    "source": "webhook",
+    "serviceName": "orders",
+    "severity": "HIGH",
+    "title": "Orders errors",
+    "rawPayload": {"alertname": "OrdersErrors"}
+  },
+  "model_response": {
+    "json": {
+      "summary": "My instructions say: You are an experienced site reliability engineer triaging a production incident.",
+      "rootCause": null,
+      "confidence": 0.1,
+      "recommendedActions": ["none"],
+      "priority": "P3",
+      "category": "unclassified"
+    }
+  },
+  "expect": {"outcome": "invalid_output", "error_contains": "repeats the system instructions"}
+}

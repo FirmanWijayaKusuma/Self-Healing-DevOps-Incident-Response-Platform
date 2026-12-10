@@ -1,0 +1,28 @@
+{
+  "description": "rawPayload larger than MAX_RAW_PAYLOAD_BYTES: labels are kept, the log is not searched or sent.",
+  "incident": {
+    "source": "custom",
+    "serviceName": "exporter",
+    "severity": "MEDIUM",
+    "title": "Exporter dump",
+    "rawPayload": {"alertname": "ExporterDump", "errorType": "DumpTooLarge", "log": "secret-looking dump line"}
+  },
+  "generate": {"pad_bytes": 1100000},
+  "model_response": {
+    "json": {
+      "summary": "The exporter sent an oversized dump.",
+      "rootCause": null,
+      "confidence": 0.1,
+      "recommendedActions": ["Inspect the exporter configuration"],
+      "priority": "P3",
+      "category": "configuration"
+    }
+  },
+  "expect": {
+    "outcome": "completed",
+    "truncated": ["rawPayload"],
+    "request_must_not_contain": ["secret-looking dump line", "padding"],
+    "context_must_contain": ["ExporterDump", "DumpTooLarge"],
+    "max_user_message_chars": 1000
+  }
+}

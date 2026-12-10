@@ -1,5 +1,59 @@
 # Claude Code Report
 
+## AI safety hardening of the worker
+
+Date: 2026-12-10 · Status: **Implemented and validated; all suites green with 0 skipped tests. Not committed, not pushed.** `infra/.env` and `graphify-out/` were not touched. No secret value appears in this report.
+
+### 1. What changed
+
+- **Sanitizer** (`apps/ai-agent-worker/src/agent_worker/sanitizer.py`, rewritten). Fixed pipeline *extract → redact → neutralize → clean → truncate*.
+  - Redaction now covers: private-key blocks (also unterminated ones and orphaned `END` lines), URL credentials, `Authorization` headers, bearer/basic tokens, JWTs, AWS key IDs and 40-character secrets, Google API keys / OAuth tokens / client secrets, `sk-` keys, GitHub classic and fine-grained tokens, GitLab and Slack tokens, secret-named CLI flags and `key=value` / `key: value` assignments, e-mail addresses, international and local phone numbers, Luhn-checked card numbers, other numbers of 12+ digits, IPv4/IPv6 addresses, and high-entropy strings.
+  - Prompt-injection phrases and role/delimiter tags become `[FILTERED]`.
+- **Deterministic limits.**
+  - Raw payload: 1 MiB; anything larger keeps only its labels.
+  - Field lengths: title 300, labels 200/120.
+  - Log: the first 20 and the last 20 lines, with a `[… N lines omitted …]` marker; 300 characters per line, 3000 per excerpt.
+  - Whole context: 4000 characters.
+  - The context carries a `truncated` list naming every field that was cut.
+  - Lines are selected before redaction. Redacting a whole large log was too slow, and each selected block is redacted on its own so a secret cannot leak across the cut.
+- **Prompt** (`ai_processor.py`, `PROMPT_VERSION = "v2"`).
+  - The system prompt is static: no incident data, settings or keys. It declares the data untrusted and tells the model never to repeat its instructions.
+  - The incident data sits in one `<incident_data>` block. Its JSON is escaped (`<`, `>`, `&`), so the data cannot forge the closing tag.
+- **Output validation.**
+  - Strict pydantic schema: `confidence` 0..1, `priority` P1–P4, `recommendedActions` 1–10 strings, `category` a lower-case label. Extra keys and duplicate keys are rejected.
+  - Answers longer than 16 000 characters are rejected.
+  - A code fence is accepted only when it wraps the whole answer.
+  - An answer that echoes the prompt is rejected.
+  - Model text is redacted again before it is stored.
+  - Error messages carry only a JSON position or the failed schema rule. Exceptions are raised `from None`. Gateway errors are reduced to their first line, redacted and capped.
+- **Tests and CI.**
+  - New `tests/test_ai_eval.py` with 11 fixtures in `tests/fixtures/ai_eval/`: normal, prompt injection, fake credentials, PII, long log, oversized payload, and invalid, empty, schema-violating, prompt-leaking and fenced-with-secret model answers.
+  - Fake secrets are expanded from `{{FAKE_*}}` placeholders, so the fixture files hold none.
+  - An autouse fixture in `conftest.py` makes every real HTTP request fail.
+  - CI runs pytest with `PROCESSOR_MODE=placeholder` and empty keys, and its report check now also expects `tests.test_ai_eval=34`.
+- **Docs**: `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md` (new "AI safety" section).
+
+### 2. Guarantees checked by tests
+
+- The placeholder processor works unchanged.
+- Invalid AI output is never stored as `COMPLETED`: retried, then `FAILED` + dead-letter, and the fallback is not used.
+- The prompt and the answer never appear in log records. The API key and master key never appear in the request data, results or errors.
+- No test can reach a real gateway.
+- The same incident always produces the same request.
+
+### 3. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` | OK (default services `postgres redis`) |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| `mvn -B test` | BUILD SUCCESS, **39 tests, 0 failures, 0 errors, 0 skipped** |
+| `python -m pytest` (venv) | **275 passed, 0 skipped** (was 183) |
+| `check_test_reports.py` | `test_ai_eval` 34, `test_persistence` 11, `test_backfill` 13, `InvestigationIntegrationTest` 9; 0 skipped |
+| Secret scan of all changed/new files | 0 matches with real local secrets; pattern hits are only fake test values and variable names |
+
+Note: the worker container of the running stack still uses the previous image until it is rebuilt (`docker compose ... up -d --build worker`).
+
 ## Commit readiness check: LiteLLM integration
 
 Date: 2026-12-09 · Status: **Ready to commit. No secret in any file that would be committed; all validations green with 0 skipped tests. Not committed, not pushed.** No secret value is written here; `infra/.env` was read only to compare values and was not changed.

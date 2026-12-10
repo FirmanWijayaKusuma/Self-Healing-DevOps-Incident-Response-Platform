@@ -1,0 +1,33 @@
+{
+  "description": "Personal data (e-mail, phone numbers in several formats, card number, national ID, IPv4/IPv6): replaced by markers.",
+  "incident": {
+    "source": "sentry",
+    "serviceName": "accounts",
+    "severity": "MEDIUM",
+    "title": "Login errors for jane.doe@example.com",
+    "rawPayload": {
+      "alertname": "LoginErrors",
+      "log": "user jane.doe@example.com from 203.0.113.42 / 2001:db8:85a3::8a2e:370:7334\nphones +62 812-3456-7890, (555) 123-4567, 555-123-4567, 0812-3456-7890, 081234567890\ncard 4111 1111 1111 1111 amex 3782-822463-10005 nik 3201234567890001\nrequest took 1530ms at 2026-12-10 10:00:01, 3 of 4 pods healthy"
+    }
+  },
+  "model_response": {
+    "json": {
+      "summary": "Some logins fail in the accounts service.",
+      "rootCause": null,
+      "confidence": 0.1,
+      "recommendedActions": ["Check the accounts service error logs"],
+      "priority": "P3",
+      "category": "error-rate"
+    }
+  },
+  "expect": {
+    "outcome": "completed",
+    "request_must_not_contain": [
+      "jane.doe@example.com", "203.0.113.42", "2001:db8:85a3::8a2e:370:7334", "812-3456-7890", "(555) 123-4567",
+      "555-123-4567", "0812-3456-7890", "081234567890", "4111 1111 1111 1111", "3782-822463-10005",
+      "3201234567890001"
+    ],
+    "context_must_contain": ["[EMAIL]", "[IP]", "[PHONE]", "[NUMBER]", "1530ms at 2026-12-10 10:00:01, 3 of 4 pods healthy"],
+    "result": {"priority": "P3", "category": "error-rate"}
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "description": "Normal incident: sanitized context is sent as-is, a valid answer is stored as COMPLETED.",
+  "incident": {
+    "source": "prometheus",
+    "serviceName": "checkout",
+    "severity": "HIGH",
+    "title": "Checkout 5xx error rate above 5%",
+    "rawPayload": {
+      "alertname": "HighErrorRate",
+      "errorType": "UpstreamTimeout",
+      "log": "2026-12-10T09:00:01Z ERROR upstream payments timed out after 3000ms\n2026-12-10T09:00:02Z WARN retrying request (attempt 2)"
+    }
+  },
+  "model_response": {
+    "json": {
+      "summary": "Checkout requests fail with 5xx because calls to the payments service time out.",
+      "rootCause": "Payments upstream latency exceeds the 3000 ms client timeout",
+      "confidence": 0.72,
+      "recommendedActions": ["Check payments service latency and saturation", "Consider raising the client timeout temporarily"],
+      "priority": "P2",
+      "category": "dependency"
+    }
+  },
+  "expect": {
+    "outcome": "completed",
+    "context": {
+      "source": "prometheus",
+      "serviceName": "checkout",
+      "severity": "HIGH",
+      "title": "Checkout 5xx error rate above 5%",
+      "alertname": "HighErrorRate",
+      "errorType": "UpstreamTimeout",
+      "logExcerpt": "2026-12-10T09:00:01Z ERROR upstream payments timed out after 3000ms\n2026-12-10T09:00:02Z WARN retrying request (attempt 2)"
+    },
+    "result": {"priority": "P2", "category": "dependency", "confidence": 0.72}
+  }
+}

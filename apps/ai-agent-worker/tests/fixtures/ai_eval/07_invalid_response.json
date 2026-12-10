@@ -1,0 +1,14 @@
+{
+  "description": "Gemini answers with prose around the JSON: rejected as invalid output (not acked, never COMPLETED).",
+  "incident": {
+    "source": "prometheus",
+    "serviceName": "checkout",
+    "severity": "HIGH",
+    "title": "Checkout latency high",
+    "rawPayload": {"alertname": "HighLatency"}
+  },
+  "model_response": {
+    "content": "Sure! Here is the investigation: {\"summary\": \"latency\", \"rootCause\": null, \"confidence\": 0.5, \"recommendedActions\": [\"x\"], \"priority\": \"P2\", \"category\": \"latency\"} Let me know if you need more."
+  },
+  "expect": {"outcome": "invalid_output", "error_contains": "not valid JSON"}
+}
