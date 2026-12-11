@@ -16,6 +16,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    # Comes back with Docker Desktop (like core-api/worker/litellm); stays down after an explicit `stop`.
+    restart: unless-stopped
 
   redis:
     image: redis:8-alpine
@@ -30,6 +32,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
 
   # Opt-in (profile "worker"): the default `up` still starts only postgres and redis.
   # On startup Flyway applies V1..V3 (incl. table `investigations`), so the worker never depends on a
@@ -86,14 +89,19 @@ services:
       LOG_LEVEL: ${WORKER_LOG_LEVEL:-INFO}
       MAX_DELIVERY_ATTEMPTS: ${WORKER_MAX_DELIVERY_ATTEMPTS:-5}   # processing attempts before dead-letter
       CLAIM_MIN_IDLE_MS: ${WORKER_CLAIM_MIN_IDLE_MS:-30000}       # wait before a failed entry is retried
-      # AI processing (opt-in). placeholder = deterministic rules; gemini = Gemini via the LiteLLM gateway,
-      # which runs in profile "ai" (start with --profile worker --profile ai).
+      # AI processing (opt-in). placeholder = deterministic rules; ai (legacy: gemini) = the AI_PROVIDER's
+      # model via the LiteLLM gateway, which runs in profile "ai" (start with --profile worker --profile ai).
       PROCESSOR_MODE: ${PROCESSOR_MODE:-placeholder}
+      AI_PROVIDER: ${AI_PROVIDER:-gemini}                         # gemini | deepseek
       GEMINI_MODEL: ${GEMINI_MODEL:-}                             # model ID; sent as gemini/<GEMINI_MODEL>
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}                         # model ID; sent as deepseek/<DEEPSEEK_MODEL>
       LITELLM_BASE_URL: ${LITELLM_BASE_URL:-http://litellm:4000}
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}                 # never GEMINI_API_KEY: only the gateway has it
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}                 # never a provider key: only the gateway has them
       AI_REQUEST_TIMEOUT_S: ${AI_REQUEST_TIMEOUT_S:-30}
       AI_FALLBACK: ${AI_FALLBACK:-none}                           # none | placeholder (when the gateway is unavailable)
+      AI_RETRY_BASE_DELAY_S: ${AI_RETRY_BASE_DELAY_S:-30}         # AI cooldown after a 429/503/timeout; doubles per failure
+      AI_RETRY_MAX_DELAY_S: ${AI_RETRY_MAX_DELAY_S:-1800}         # cap (also for Retry-After / retryDelay hints)
+      AI_RETRY_JITTER_S: ${AI_RETRY_JITTER_S:-5}
     depends_on:
       redis:
         condition: service_healthy
@@ -115,8 +123,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 15s
 
-  # Opt-in (profile "ai"): LiteLLM gateway in front of the Gemini API. Holds GEMINI_API_KEY; the worker
-  # only knows LITELLM_MASTER_KEY. Both come from the shell or infra/.env (git-ignored), never from the repo.
+  # Opt-in (profile "ai"): LiteLLM gateway in front of the Gemini and DeepSeek APIs. Holds GEMINI_API_KEY and
+  # DEEPSEEK_API_KEY; the worker only knows LITELLM_MASTER_KEY. Both come from the shell or infra/.env (git-ignored), never from the repo.
   # Without LITELLM_MASTER_KEY the container refuses to start (an unauthenticated gateway is not allowed).
   litellm:
     profiles: ["ai"]
@@ -126,9 +134,11 @@ services:
       - |
         if [ -z "$${LITELLM_MASTER_KEY}" ]; then echo "LITELLM_MASTER_KEY is not set; refusing to start" >&2; exit 1; fi
         if [ -z "$${GEMINI_API_KEY}" ]; then echo "WARNING: GEMINI_API_KEY is not set; Gemini calls will fail" >&2; fi
+        if [ -z "$${DEEPSEEK_API_KEY}" ]; then echo "WARNING: DEEPSEEK_API_KEY is not set; DeepSeek calls will fail" >&2; fi
         exec /app/docker-entrypoint.sh --config /etc/litellm/config.yaml --host 0.0.0.0 --port 4000
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
       LITELLM_TELEMETRY: "False"
     volumes:

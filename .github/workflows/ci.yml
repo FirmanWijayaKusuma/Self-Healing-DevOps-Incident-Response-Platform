@@ -42,6 +42,21 @@ jobs:
           echo "default services: $services"
           test "$services" = "postgres redis"
 
+      - name: Provider API keys reach only the LiteLLM gateway, never the worker
+        run: |
+          docker compose -f infra/docker-compose.yml --profile worker --profile ai config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          worker = services["ai-agent-worker"].get("environment") or {}
+          gateway = services["litellm"].get("environment") or {}
+          keys = ("GEMINI_API_KEY", "DEEPSEEK_API_KEY")
+          assert not any(k in worker for k in keys), "a provider key is passed to the worker"
+          assert all(k in gateway for k in keys), "the gateway is missing a provider key variable"
+          assert "LITELLM_MASTER_KEY" in worker
+          print("provider keys: gateway only")
+          '
+
   java:
     name: Java (core-api)
     runs-on: ubuntu-24.04
@@ -135,6 +150,8 @@ jobs:
           --expect tests.test_persistence=11
           --expect tests.test_backfill=13
           --expect tests.test_ai_eval=34
+          --expect tests.test_ai_cooldown=63
+          --expect tests.test_deepseek_provider=29
           test-results/junit.xml
 
       - name: Upload test report

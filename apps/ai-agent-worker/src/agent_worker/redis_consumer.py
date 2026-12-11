@@ -12,6 +12,8 @@ Guarantees, per stream entry:
 - an unavailable processor dependency (LiteLLM gateway/Gemini: timeout, rate limit, gateway error;
   ProcessorUnavailableError) is transient too: the attempt is refunded and the entry stays pending, to
   be reclaimed after `claim_min_idle_ms`. Polling goes on, so other entries are not blocked.
+  Such a failure also starts the AI cooldown (agent_worker.ai_cooldown): until it ends, the processor
+  raises AiCooldownActiveError without sending a request, and every entry is deferred the same way.
   Invalid processor output (InvalidProcessorOutputError) is an ordinary processing failure: it counts.
 
 Attempt counting: `{key_prefix}:attempts:{stream}:{entry_id}` (Redis hash, TTL 7 days) is incremented
@@ -46,7 +48,12 @@ from agent_worker.persistence import (
     InvestigationRepository,
     SaveResult,
 )
-from agent_worker.processor import PROCESSOR_NAME, InvestigationProcessor, ProcessorUnavailableError
+from agent_worker.processor import (
+    PROCESSOR_NAME,
+    AiCooldownActiveError,
+    InvestigationProcessor,
+    ProcessorUnavailableError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -210,11 +217,21 @@ class StreamConsumer:
 
             try:
                 result = self._processor.process(event)
+            except AiCooldownActiveError as exc:
+                self._refund_attempt(entry_id)  # no request was sent: nothing happened to this event
+                log.debug("AI cooldown active (%.0fs left), entry left pending event_id=%s entry_id=%s",
+                          exc.remaining_s, event_id, entry_id)
+                return Outcome.DEFERRED
             except ProcessorUnavailableError as exc:
                 self._refund_attempt(entry_id)  # the AI gateway's outage is not the event's fault
                 log.warning("processor unavailable, entry left pending for retry (attempt not counted) "
                             "event_id=%s entry_id=%s: %s", event_id, entry_id, exc)
                 return Outcome.DEFERRED
+            except RETRYABLE_ERRORS:
+                # Redis/PostgreSQL failed inside the processor (e.g. reading the AI cooldown): an outage,
+                # handled by the run loop's reconnect backoff like any other; the attempt does not count.
+                self._refund_attempt(entry_id)
+                raise
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 if attempt >= s.max_delivery_attempts:

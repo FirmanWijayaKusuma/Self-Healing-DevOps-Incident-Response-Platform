@@ -10,20 +10,24 @@ Two processors, selected with `PROCESSOR_MODE`:
 | Mode | Processor | `processor_version` | `root_cause` / `confidence` |
 |------|-----------|---------------------|-----------------------------|
 | `placeholder` (default) | `PlaceholderInvestigationProcessor`: deterministic rules (severity → priority; keywords in the title, then the alert name → category), no external call. Also the test double and the optional AI fallback | `deterministic-placeholder-v1` | NULL (not assessed) |
-| `gemini` | `GeminiInvestigationProcessor`: sanitized context → LiteLLM gateway → Gemini → validated JSON | `litellm:gemini/<GEMINI_MODEL>` | set by the model |
+| `ai` (legacy alias `gemini`) | `LiteLlmInvestigationProcessor` for `AI_PROVIDER`: `DeepSeekInvestigationProcessor` or `GeminiInvestigationProcessor`. Sanitized context → LiteLLM gateway → provider → validated JSON | `litellm:deepseek/<DEEPSEEK_MODEL>` (e.g. `litellm:deepseek/deepseek-flash`) or `litellm:gemini/<GEMINI_MODEL>` | set by the model |
+
+Both providers share the prompt, sanitizer, schema validation, failure classes, retry limit,
+dead-letter and AI cooldown; only the `model` field of the request differs.
 
 ## AI processing (Gemini through LiteLLM)
 
 ```text
 incident.created event
    └─ sanitizer.incident_context()      allowlist + redaction + injection filter + deterministic limits
-        └─ POST {LITELLM_BASE_URL}/v1/chat/completions   Bearer LITELLM_MASTER_KEY, model gemini/<GEMINI_MODEL>,
+        └─ POST {LITELLM_BASE_URL}/v1/chat/completions   Bearer LITELLM_MASTER_KEY, model <AI_PROVIDER>/<model>,
              │                                           response_format json_object, timeout AI_REQUEST_TIMEOUT_S
              ├─ 200 + valid JSON matching the schema  → COMPLETED investigation → XACK
              ├─ 200 but invalid JSON / schema / truncated / empty → InvalidProcessorOutputError:
              │     counts as an attempt; retried up to MAX_DELIVERY_ATTEMPTS, then FAILED + dead-letter
-             └─ timeout, connection error, 429, other non-2xx → ProcessorUnavailableError:
-                   AI_FALLBACK=none        → entry left pending, attempt refunded, retried after CLAIM_MIN_IDLE_MS
+             └─ timeout, connection error, 429, 503, other non-2xx → ProcessorUnavailableError:
+                   starts the AI cooldown: no request to LiteLLM for ANY event until it ends
+                   AI_FALLBACK=none        → entry left pending, attempt refunded, retried after the cooldown
                    AI_FALLBACK=placeholder → the deterministic processor answers (its own processor_version)
 ```
 
@@ -86,7 +90,19 @@ Summary, root cause and actions are redacted again before they are stored. `conf
 3 decimals (`NUMERIC(4,3)`). Error messages contain only a JSON position or the failed schema rule,
 never the answer; prompts and answers are never logged by the worker.
 
-**Secrets.** The worker never sees `GEMINI_API_KEY`; only the LiteLLM container does. The worker uses
+**AI cooldown** (`agent_worker/ai_cooldown.py`, `CooldownGate` between `FallbackProcessor` and the
+Gemini processor). A transient failure (HTTP 429, 503 or other non-2xx, timeout, connection error)
+starts a cooldown kept in the Redis hash `{KEY_PREFIX}:ai-cooldown`, shared by all workers. During the
+cooldown no request is sent: entries are deferred (attempt refunded, stay pending, never `FAILED` or
+dead-lettered), or answered by the placeholder with `AI_FALLBACK=placeholder`. Delay of the *n*-th
+consecutive failure: `min(BASE * 2^(n-1), MAX) - jitter`; a `Retry-After` header or Gemini
+`retryDelay` is respected as a minimum (`hint + jitter`), capped at `MAX`. The first answer from the
+model after the cooldown resets it. Example (defaults, 503 outage): ~30 s, 60 s, 120 s, 240 s, 480 s,
+960 s, then 1800 s per probe; entries are retried at the first reclaim (`CLAIM_MIN_IDLE_MS`) after the
+cooldown ends. To end a cooldown early (e.g. after fixing a key): `redis-cli DEL agent-worker:ai-cooldown`.
+
+**Secrets.** The worker never sees `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`; only the LiteLLM container
+does (`infra/litellm/config.yaml` routes `gemini/*` and `deepseek/*` with `os.environ/...` keys). The worker uses
 `LITELLM_MASTER_KEY` (kept out of `Settings`' repr). The prompt and model answers are not logged by the
 gateway (`turn_off_message_logging`). The gateway's own retries are off (`num_retries: 0`): the
 worker's pending-entry mechanism is the only retry loop.
@@ -175,12 +191,17 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `RECONNECT_MAX_ATTEMPTS` | `10` (applies to Redis and PostgreSQL) |
 | `RECONNECT_INITIAL_DELAY_S` / `RECONNECT_MAX_DELAY_S` | `1` / `30` |
 | `LOG_LEVEL` | `INFO` |
-| `PROCESSOR_MODE` | `placeholder` (`placeholder` or `gemini`) |
+| `PROCESSOR_MODE` | `placeholder` (`placeholder` or `ai`; the legacy `gemini` is accepted, normalized to `ai`, and logged with a hint) |
+| `AI_PROVIDER` | `gemini` (`gemini` or `deepseek`) |
+| `DEEPSEEK_MODEL` | – (required for `deepseek`; sent as `deepseek/<id>`; a `deepseek/` prefix is accepted) |
 | `GEMINI_MODEL` | – (required for `gemini`; model ID, sent as `gemini/<id>`; a `gemini/` prefix is accepted) |
 | `LITELLM_BASE_URL` | `http://localhost:4000` (Compose: `http://litellm:4000`) |
-| `LITELLM_MASTER_KEY` | – (required for `gemini`) |
+| `LITELLM_MASTER_KEY` | – (required for `ai`) |
 | `AI_REQUEST_TIMEOUT_S` | `30` (must be below `LOCK_TTL_MS`) |
 | `AI_FALLBACK` | `none` (`none` or `placeholder`; only used when the gateway is unavailable, never for invalid answers) |
+| `AI_RETRY_BASE_DELAY_S` | `30` (AI cooldown after the first transient failure) |
+| `AI_RETRY_MAX_DELAY_S` | `1800` (cap of the doubling cooldown and of `Retry-After` / `retryDelay` hints) |
+| `AI_RETRY_JITTER_S` | `5` (0 … base; subtracted from the backoff, added to a hint) |
 
 Invalid AI settings (unknown mode, missing model or key, timeout ≥ lock TTL) stop the worker at startup.
 
@@ -204,8 +225,8 @@ Or in Docker (Compose profile `worker` starts PostgreSQL, Redis, core-api and th
 docker compose -f infra/docker-compose.yml --profile worker up -d --build --wait
 ```
 
-With Gemini (set `PROCESSOR_MODE=gemini`, `GEMINI_MODEL`, `GEMINI_API_KEY`, `LITELLM_MASTER_KEY` in
-`infra/.env`, which git ignores, or in the shell):
+With an LLM (set `PROCESSOR_MODE=ai`, `AI_PROVIDER`, the provider's `*_MODEL` and `*_API_KEY`, and
+`LITELLM_MASTER_KEY` in `infra/.env`, which git ignores, or in the shell):
 
 ```sh
 docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d --build --wait
@@ -271,3 +292,10 @@ settings validation.
 states the expected outcome, what the request must and must not contain, and the stored result. Fake
 secrets are written as `{{FAKE_*}}` placeholders and expanded at test time, so the fixture files hold
 none. `tests/conftest.py` blocks all real HTTP transports, so the suite can never call Gemini.
+
+`tests/test_ai_cooldown.py` drives the cooldown with a fake clock and fixed or seeded jitter: backoff
+sequence and cap, jitter bounds, `Retry-After` (seconds and HTTP date) and Gemini `retryDelay`, 429 /
+503 / timeout / connection error, no requests during the cooldown (shared across workers), entries
+pending with no attempt used, recovery storing investigations and resetting the cooldown, invalid output
+still under the normal retry limit, the placeholder fallback, Redis failures as outages, a simulated
+day-long outage, and logs free of keys, prompts, answers and payloads.

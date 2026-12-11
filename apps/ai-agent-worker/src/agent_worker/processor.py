@@ -47,7 +47,22 @@ _ACTIONS = {
 class ProcessorUnavailableError(RuntimeError):
     """A dependency of the processor (e.g. the LiteLLM gateway or Gemini) is unavailable: timeout,
     rate limit, gateway or connection error. Transient: the entry stays pending and the attempt does not
-    count towards MAX_DELIVERY_ATTEMPTS, like a Redis or PostgreSQL outage."""
+    count towards MAX_DELIVERY_ATTEMPTS, like a Redis or PostgreSQL outage.
+
+    `retry_after_s`: how long the dependency asked us to wait (HTTP Retry-After, Gemini retryDelay), if it
+    said so; used as the minimum of the AI cooldown (see agent_worker.ai_cooldown)."""
+
+    def __init__(self, message: str, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
+class AiCooldownActiveError(ProcessorUnavailableError):
+    """The AI cooldown is active: no request was sent. Transient like any ProcessorUnavailableError."""
+
+    def __init__(self, remaining_s: float) -> None:
+        super().__init__(f"AI cooldown active, {remaining_s:.0f}s remaining (no request sent)")
+        self.remaining_s = remaining_s
 
 
 class InvalidProcessorOutputError(RuntimeError):

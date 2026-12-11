@@ -74,33 +74,45 @@ To override them for Compose, copy `infra/.env.example` to `infra/.env`; export 
 for core-api. Flyway applies the migrations on startup and Hibernate only validates the schema.
 
 Redis runs with append-only persistence (`redis-data` volume), so stream entries survive restarts.
+All services use `restart: unless-stopped`: after a reboot or a Docker Desktop restart, PostgreSQL,
+Redis (and core-api, worker, LiteLLM when their profiles were up) start again on their own; a container
+stopped explicitly with `docker compose stop` stays stopped.
 
-### AI processing with Gemini (opt-in)
+### AI processing with DeepSeek or Gemini (opt-in)
 
-The worker defaults to `PROCESSOR_MODE=placeholder` (deterministic, no external call). To let Gemini
-investigate, run the LiteLLM gateway (profile `ai`) and switch the worker to `gemini`. The secrets go
-in `infra/.env` (git-ignored) or the shell, **never in a tracked file**:
+The worker defaults to `PROCESSOR_MODE=placeholder` (deterministic, no external call). To let an LLM
+investigate, run the LiteLLM gateway (profile `ai`), switch the worker to `ai` and pick the provider
+with `AI_PROVIDER` (`deepseek` or `gemini`; `PROCESSOR_MODE=gemini` is still accepted as an alias of
+`ai`). The secrets go in `infra/.env` (git-ignored) or the shell, **never in a tracked file**:
 
 ```sh
 # infra/.env  (copy infra/.env.example; this file is ignored by git)
-PROCESSOR_MODE=gemini
-GEMINI_MODEL=<model id from https://ai.google.dev/gemini-api/docs/models>   # sent as gemini/<id>
-GEMINI_API_KEY=<your Gemini API key>        # only the LiteLLM container receives it
+PROCESSOR_MODE=ai
+AI_PROVIDER=deepseek
+DEEPSEEK_MODEL=deepseek-flash               # sent as deepseek/deepseek-flash
+DEEPSEEK_API_KEY=<your DeepSeek API key>    # only the LiteLLM container receives it
 LITELLM_MASTER_KEY=sk-<random string>       # the worker authenticates to the gateway with this
+# Gemini instead: AI_PROVIDER=gemini, GEMINI_MODEL=<model id>, GEMINI_API_KEY=<your Gemini API key>
 
 docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d --build --wait
 ```
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `PROCESSOR_MODE` | `placeholder` | `placeholder` or `gemini` |
+| `PROCESSOR_MODE` | `placeholder` | `placeholder` or `ai` (documented values). The old value `gemini` is still accepted as an alias of `ai`; it is normalized, so the worker logs `mode=ai provider=<AI_PROVIDER>` plus a hint to switch to `ai` |
+| `AI_PROVIDER` | `gemini` | `deepseek` or `gemini`: which provider the worker asks through LiteLLM |
+| `DEEPSEEK_MODEL` | – (required for `deepseek`) | DeepSeek model ID; the worker sends `deepseek/<DEEPSEEK_MODEL>` |
+| `DEEPSEEK_API_KEY` | – | DeepSeek API key, passed **only** to the LiteLLM container |
 | `GEMINI_MODEL` | – (required for `gemini`) | Gemini model ID; the worker sends `gemini/<GEMINI_MODEL>` to LiteLLM |
 | `GEMINI_API_KEY` | – | Gemini API key, passed **only** to the LiteLLM container |
 | `LITELLM_BASE_URL` | `http://litellm:4000` in Compose, `http://localhost:4000` for a host-run worker | Gateway URL |
-| `LITELLM_MASTER_KEY` | – (required for `gemini` and for the gateway) | Gateway key; the gateway refuses to start without it |
+| `LITELLM_MASTER_KEY` | – (required for `ai` and for the gateway) | Gateway key; the gateway refuses to start without it |
 | `LITELLM_PORT` | `4000` | Host port of the gateway, bound to `127.0.0.1` only |
 | `AI_REQUEST_TIMEOUT_S` | `30` | Timeout of one LLM request (must stay below the worker's 60 s lock TTL) |
 | `AI_FALLBACK` | `none` | `none`: while LiteLLM/Gemini is unavailable, entries stay pending and are retried. `placeholder`: the deterministic processor answers instead |
+| `AI_RETRY_BASE_DELAY_S` | `30` | AI cooldown after the first transient failure (429, 503, timeout, connection error): no request to LiteLLM until it ends |
+| `AI_RETRY_MAX_DELAY_S` | `1800` | Cap of the cooldown, which doubles per consecutive failure; also caps `Retry-After` / Gemini `retryDelay` |
+| `AI_RETRY_JITTER_S` | `5` | Random spread so several workers do not retry at the same moment |
 
 What leaves the worker: only an allowlisted, redacted context (`source`, `serviceName`, `severity`,
 `title`, `alertname`, error type, a log excerpt of the first 20 + last 20 lines, at most 3000
@@ -239,7 +251,10 @@ docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.
   `confidence`). An **invalid AI answer** (not JSON, schema violation, truncated) is never stored as
   `COMPLETED`: it counts as a failed attempt and is retried up to `MAX_DELIVERY_ATTEMPTS`. A **timeout,
   rate limit (429) or gateway error** leaves the entry pending without using up an attempt (or, with
-  `AI_FALLBACK=placeholder`, the deterministic processor answers).
+  `AI_FALLBACK=placeholder`, the deterministic processor answers) and starts an **AI cooldown**: no
+  request is sent for any event until it ends (about 30 s, doubling per consecutive failure up to
+  30 min, at least the gateway's `Retry-After` / `retryDelay`). Pending events are never failed or
+  dead-lettered by an outage; the first successful answer resets the cooldown.
 
 Investigation storage:
 
@@ -306,12 +321,17 @@ What the suites cover:
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (275 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (364 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
   (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
   injection, fake credentials, PII, long log, oversized payload, invalid/empty/leaking model answers);
-  an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
+  `tests/test_deepseek_provider.py` (29 tests) covers DeepSeek as the provider (model
+  `deepseek/deepseek-flash`, `processor_version`, sanitizer, schema, retry limit, dead-letter,
+  cooldown, fallback, and that the provider key reaches only the gateway);
+  `tests/test_ai_cooldown.py` (63 tests) covers the AI cooldown (Retry-After, exponential backoff,
+  jitter bounds, no requests during the cooldown, pending entries, recovery, fallback, clean logs) with a
+  fake clock; an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
   `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
 
@@ -338,7 +358,9 @@ passing green with skipped integration tests. When adding integration tests, rai
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
 no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
 `LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
-throwaway containers. The Python report check also expects `tests.test_ai_eval=34`.
+throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63` and `tests.test_deepseek_provider=29`. The
+compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
+service only, never to the worker.
 
 Run the same checks locally (from the repo root, after the tests above):
 

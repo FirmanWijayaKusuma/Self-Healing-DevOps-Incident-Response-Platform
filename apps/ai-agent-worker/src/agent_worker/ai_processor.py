@@ -7,7 +7,8 @@
 Failure classes (how the consumer treats them is described in agent_worker.redis_consumer):
 - ProcessorUnavailableError: timeout, connection error, rate limit (429) or any other non-2xx answer from
   the gateway. Transient: entry left pending, attempt not counted (or the placeholder answers instead,
-  with AI_FALLBACK=placeholder).
+  with AI_FALLBACK=placeholder). It carries the gateway's retry hint (Retry-After / Gemini retryDelay),
+  and starts the AI cooldown (agent_worker.ai_cooldown) during which no request is sent at all.
 - InvalidProcessorOutputError: the gateway answered, but the model's output is empty, too long, not a single
   JSON object, breaks the schema, or echoes the instructions. Counts as an attempt; never stored as a
   COMPLETED investigation, and the fallback is not used for it.
@@ -22,6 +23,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -198,10 +201,12 @@ class LiteLlmClient:
             raise ProcessorUnavailableError(f"LiteLLM gateway unreachable: {type(exc).__name__}") from None
 
         if response.status_code == 429:
-            raise ProcessorUnavailableError(f"rate limited (HTTP 429): {_error_message(response)}")
+            raise ProcessorUnavailableError(f"rate limited (HTTP 429): {_error_message(response)}",
+                                            retry_after_s=retry_hint(response))
         if response.status_code != 200:
             raise ProcessorUnavailableError(
-                f"LiteLLM gateway error (HTTP {response.status_code}): {_error_message(response)}")
+                f"LiteLLM gateway error (HTTP {response.status_code}): {_error_message(response)}",
+                retry_after_s=retry_hint(response))
         try:
             choice = response.json()["choices"][0]
             content = choice["message"]["content"]
@@ -219,6 +224,35 @@ class LiteLlmClient:
         self._http.close()
 
 
+# Gemini puts {"@type": ".../google.rpc.RetryInfo", "retryDelay": "34s"} in its error details; LiteLLM passes
+# the Gemini error text on inside its own message, so the body is searched as text. Only a number is taken.
+_RETRY_DELAY = re.compile(r'\\?"retryDelay\\?"\s*:\s*\\?"(\d{1,6}(?:\.\d{1,9})?)s\\?"')
+_RETRY_IN = re.compile(r"(?i)\bretry in (\d{1,6}(?:\.\d{1,9})?)\s*s(?:ec(?:onds?)?)?\b")
+_HINT_SCAN_CHARS = 20_000
+
+
+def retry_hint(response: httpx.Response, now: datetime | None = None) -> float | None:
+    """Seconds the gateway asks us to wait: HTTP Retry-After (seconds or HTTP date), else Gemini's
+    retryDelay / "retry in Ns" from the error body. None if absent or unparsable. Plausibility and the
+    AI_RETRY_MAX_DELAY_S cap are applied by the cooldown."""
+    header = response.headers.get("retry-after", "").strip()
+    if header:
+        try:
+            return float(header)
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(header)
+            except (TypeError, ValueError, IndexError):
+                when = None
+            if when is not None:
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=UTC)
+                return (when - (now or datetime.now(UTC))).total_seconds()
+    text = response.text[:_HINT_SCAN_CHARS]
+    match = _RETRY_DELAY.search(text) or _RETRY_IN.search(text)
+    return float(match.group(1)) if match else None
+
+
 def _error_message(response: httpx.Response) -> str:
     """First line of the gateway's error message, redacted and capped: it is logged and may be stored."""
     try:
@@ -229,12 +263,14 @@ def _error_message(response: httpx.Response) -> str:
     return redact(first_line)[:200]
 
 
-class GeminiInvestigationProcessor:
-    """PROCESSOR_MODE=gemini: asks Gemini (via LiteLLM) for a structured investigation."""
+class LiteLlmInvestigationProcessor:
+    """PROCESSOR_MODE=ai: asks the configured provider's model (via LiteLLM) for a structured investigation.
+    Provider-neutral: same prompt, sanitizer, schema and failure classes for Gemini and DeepSeek."""
 
-    def __init__(self, client: LiteLlmClient, model_id: str) -> None:
+    def __init__(self, client: LiteLlmClient, provider: str, model_id: str) -> None:
         self._client = client
-        self.model = f"gemini/{model_id}"  # LiteLLM provider/model format
+        self.provider = provider
+        self.model = f"{provider}/{model_id}"  # LiteLLM provider/model format, e.g. deepseek/deepseek-flash
         self.name = f"litellm:{self.model}"  # stored as processor_version
 
     def request_body(self, event: IncidentCreatedEvent) -> dict[str, Any]:
@@ -269,6 +305,26 @@ class GeminiInvestigationProcessor:
             processor=self.name,
             ai_generated=True,
         )
+
+
+class GeminiInvestigationProcessor(LiteLlmInvestigationProcessor):
+    """AI_PROVIDER=gemini: model gemini/<GEMINI_MODEL>."""
+
+    def __init__(self, client: LiteLlmClient, model_id: str) -> None:
+        super().__init__(client, "gemini", model_id)
+
+
+class DeepSeekInvestigationProcessor(LiteLlmInvestigationProcessor):
+    """AI_PROVIDER=deepseek: model deepseek/<DEEPSEEK_MODEL>."""
+
+    def __init__(self, client: LiteLlmClient, model_id: str) -> None:
+        super().__init__(client, "deepseek", model_id)
+
+
+PROVIDER_PROCESSORS: dict[str, type[LiteLlmInvestigationProcessor]] = {
+    "gemini": GeminiInvestigationProcessor,
+    "deepseek": DeepSeekInvestigationProcessor,
+}
 
 
 class FallbackProcessor:

@@ -1,5 +1,151 @@
 # Claude Code Report
 
+## DeepSeek Flash as an AI provider
+
+Date: 2026-12-10 · Status: **Implemented and validated. All suites are green with 0 skipped tests. Not committed, not pushed.** No secret value appears in this report. `infra/.env` was only read: key names and lengths, plus the non-secret settings `PROCESSOR_MODE`, `AI_PROVIDER` and `DEEPSEEK_MODEL`. It was not changed.
+
+### 1. Change
+
+- **Provider selection**
+  - New `AI_PROVIDER` setting: `gemini` (default) or `deepseek`.
+  - New `DEEPSEEK_MODEL` setting. A `deepseek/` prefix is accepted.
+  - `PROCESSOR_MODE` now accepts `ai`. `gemini` stays valid as an alias of `ai`, so existing configurations keep working.
+  - Only the active provider's model ID is required.
+  - The LiteLLM model is `<provider>/<model>`, locally `deepseek/deepseek-flash`.
+- **Processors** (`ai_processor.py`)
+  - New provider-neutral `LiteLlmInvestigationProcessor`.
+  - `DeepSeekInvestigationProcessor` and `GeminiInvestigationProcessor` are thin subclasses of it.
+  - `processor_version` is `litellm:deepseek/deepseek-flash`.
+  - `build_processor` chooses the processor through `PROVIDER_PROCESSORS`; it is still wrapped by the cooldown gate and the optional fallback.
+- **Gateway**
+  - `infra/litellm/config.yaml` routes `deepseek/*` with `api_key: os.environ/DEEPSEEK_API_KEY`, next to `gemini/*`.
+  - Compose passes `DEEPSEEK_API_KEY` to the `litellm` service only, and logs a startup warning when it is missing.
+  - The worker receives only `AI_PROVIDER`, `DEEPSEEK_MODEL`, `GEMINI_MODEL` and `LITELLM_MASTER_KEY`.
+- **`.env.example`** sets `AI_PROVIDER=deepseek` and `DEEPSEEK_MODEL=deepseek-flash`. `DEEPSEEK_API_KEY=`, `GEMINI_API_KEY=` and `LITELLM_MASTER_KEY=` are empty.
+- **Unchanged for both providers:** sanitizer, prompt, strict schema, retry limit and dead-letter, AI cooldown, fallback, log rules.
+- **CI**
+  - The compose job now checks the resolved config: provider keys are passed to `litellm` only, never to the worker.
+  - The Python report check also expects `tests.test_deepseek_provider=26`.
+- **Docs:** `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md`.
+
+### 2. Tests (`tests/test_deepseek_provider.py`, 26 tests)
+
+All tests use a mocked gateway with no real request. Fake keys are built at runtime.
+
+- Settings: model resolution, prefix handling, the legacy mode alias, Gemini as default, validation errors, and settings that never hold a provider key.
+- Wiring: DeepSeek behind the cooldown gate, with and without the fallback. Gemini is still supported.
+- Request: model `deepseek/deepseek-flash` with the master key header. The context is sanitized: the fake key, the e-mail address and the IP are redacted. The body is identical to the Gemini request except for `model`.
+- Consumer:
+  - A valid answer is stored as `COMPLETED` with the DeepSeek `processor_version`.
+  - Invalid output (not JSON, P0, confidence 1.5, an extra field) reaches the retry limit and becomes `FAILED` + dead-letter.
+  - A 429 with `Retry-After` starts a 90 s cooldown and the events stay pending with 0 attempts; recovery stores them.
+  - The placeholder fallback works.
+  - The logs contain no key, payload secret, prompt or answer.
+- Infrastructure: the DeepSeek key appears only in the `litellm` Compose service; the LiteLLM routes exist; `.env.example` keys are empty.
+
+### 3. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml config -q` | OK |
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| CI key check (resolved config) | provider keys: gateway only |
+| `mvn -B test` | BUILD SUCCESS, **39 tests, 0 failures, 0 errors, 0 skipped** |
+| `python -m pytest` (venv) | **364 passed, 0 skipped** (was 338) |
+| `check_test_reports.py` | `test_deepseek_provider` 26, `test_ai_cooldown` 63, `test_ai_eval` 34, `test_backfill` 13, `test_persistence` 11 |
+| Secret scan of changed files | 0 real secrets; the pattern hits are variable names, placeholders and fake test values |
+
+### 4. Open points
+
+- **Local configuration:** `infra/.env` currently has no `AI_PROVIDER`, `DEEPSEEK_MODEL` or `DEEPSEEK_API_KEY`, and `PROCESSOR_MODE=gemini`. The stack therefore keeps using Gemini until these lines are added: `AI_PROVIDER=deepseek`, `DEEPSEEK_MODEL=deepseek-flash`, `DEEPSEEK_API_KEY=...`. Rebuild and restart afterwards with `--profile worker --profile ai up -d --build`.
+- **Model ID:** public sources name DeepSeek's Flash model `deepseek-v4-flash`. If the DeepSeek API rejects `deepseek-flash`, LiteLLM answers with an HTTP error. The worker treats that as gateway-unavailable (cooldown, events stay pending), so `DEEPSEEK_MODEL` would then need to change. A smoke test with the real key has not been run.
+
+## AI cooldown: exponential backoff for transient LiteLLM/Gemini failures
+
+Date: 2026-12-10 · Status: **Implemented and validated. All suites are green with 0 skipped tests. Not committed, not pushed.** `infra/.env`, `graphify-out/` and the Redis/PostgreSQL data were not touched. No secret value appears in this report.
+
+### 1. Problem
+
+HTTP 429, HTTP 503 and timeouts left the entry pending. It was then reclaimed and retried every `CLAIM_MIN_IDLE_MS` (30 s), and every retry was another Gemini request. Each pending event therefore spent free-tier quota during an outage.
+
+### 2. Change
+
+- **New module `agent_worker/ai_cooldown.py`**
+  - `BackoffPolicy` holds the delay formula. `AiCooldown` keeps the shared state in the Redis hash `{KEY_PREFIX}:ai-cooldown`, with the fields `until`, `failures` and `reason`. `reason` holds only the failure class.
+  - `CooldownGate` wraps the Gemini processor: `FallbackProcessor` → `CooldownGate` → `GeminiInvestigationProcessor`.
+  - While the cooldown is active, the gate raises `AiCooldownActiveError` and sends no request.
+  - A transient failure starts or extends the cooldown.
+  - The next answer from the model resets the cooldown, whether it is valid or invalid.
+- **Delay for consecutive failure *n*** (j is uniform in [0, jitter]):
+  - Without a gateway hint: `min(BASE·2^(n-1), MAX) − j`.
+  - With a hint: `min(max(hint + j, backoff − j), MAX)`.
+  - So a delay never exceeds `MAX`, and a retry never comes before `Retry-After` or `retryDelay`.
+- **Retry hints** (`ai_processor.retry_hint`). Sources:
+  - the `Retry-After` header, as seconds or as an HTTP date;
+  - Gemini's `"retryDelay": "34s"`, also when LiteLLM escapes it inside its own message;
+  - "retry in Ns" in the error text.
+
+  Only the number is extracted. A hint of 0 or less, or NaN, is ignored, and every hint is capped at `MAX`.
+- **Settings and configuration**
+  - New settings: `AI_RETRY_BASE_DELAY_S=30`, `AI_RETRY_MAX_DELAY_S=1800`, `AI_RETRY_JITTER_S=5`. They are validated: 0 < base ≤ max, and 0 ≤ jitter ≤ base.
+  - The new settings were added to `config.py`, `infra/docker-compose.yml` and `infra/.env.example`. `infra/.env` was not changed, so the defaults apply.
+- **Consumer**
+  - `AiCooldownActiveError` refunds the attempt and returns `DEFERRED`, logged at DEBUG.
+  - A Redis or PostgreSQL error raised inside the processor (for example while reading the cooldown) now refunds the attempt and goes to the run loop's reconnect backoff. Before this change it would have counted as a processing failure.
+- **Unchanged behaviour**
+  - Invalid JSON or schema output counts as an attempt and ends in `FAILED` + dead-letter after `MAX_DELIVERY_ATTEMPTS`.
+  - `AI_FALLBACK=placeholder` answers at once, now also during a cooldown, without sending a request.
+  - The Redis/PostgreSQL retry path is the same.
+- **Logs** contain the failure class, the failure count, the delay and the hint only. They never contain keys, prompts, answers or payloads.
+- **CI**: the report check now also expects `tests.test_ai_cooldown=63`.
+- **Docs**: `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md` (new section "AI cooldown").
+
+### 3. Example retry timeline
+
+Defaults are used, with seeded jitter. The times are computed by `BackoffPolicy` on a simulated clock.
+
+| 503 outage | at t | no AI request for |
+|---|---|---|
+| failure 1 | 0 s | 28.4 s (backoff 30) |
+| failure 2 | 28.4 s | 59.2 s (60) |
+| failure 3 | 87.6 s | 116.7 s (120) |
+| failure 4 | 204.4 s | 239.6 s (240) |
+| failure 5 | 444.0 s | 477.3 s (480) |
+| failure 6 | 921.3 s | 958.2 s (960) |
+| failure 7+ | 1879.5 s … | ≈ 1800 s each (cap) |
+
+- **429 with hints**: Retry-After 120 gives 122.2 s; a following retryDelay of 45 s gives 59.7 s, because the 60 s backoff is longer than the hint; the third failure, with no hint, gives 119.5 s.
+- **Retry timing**: an entry is retried at the first reclaim after the cooldown, which is up to `CLAIM_MIN_IDLE_MS` later.
+- **Cost of a long outage**: a 24 h 503 outage with 5 pending events takes about 53 requests, compared with 14 400 without the cooldown.
+
+### 4. Tests (`tests/test_ai_cooldown.py`, 63 tests, fake clock, no real network)
+
+- 429 uses Retry-After, in seconds and as an HTTP date. The hint is capped at the max, and a short hint does not undercut the backoff.
+- Gemini retryDelay is found, including the LiteLLM-escaped form.
+- 503 follows the exponential sequence 30 → 1800.
+- A timeout, a connection error, a 502 and a malformed body each start a cooldown.
+- Jitter stays within its bounds: 20 seeds × 14 failure counts, with and without hints.
+- During a cooldown no request is sent, including for other events and for a second worker that shares Redis.
+- Entries stay pending with 0 attempts used, even over more polls than `MAX_DELIVERY_ATTEMPTS`. Nothing is dead-lettered and no `FAILED` row is written.
+- Recovery stores `COMPLETED` investigations, acknowledges the entries and resets the cooldown. A failed probe doubles the cooldown.
+- Invalid AI output still follows the normal retry limit, leading to `FAILED` + dead-letter, and starts no cooldown.
+- The placeholder fallback works, with no request during the cooldown.
+- A Redis error in the gate is treated as an outage, and the attempt is refunded.
+- The logs and the cooldown state contain no master key, fake Google key, payload values, prompt or answer.
+- Settings defaults and validation are covered, as are the processor wiring and placeholder mode (no cooldown keys).
+
+### 5. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml config -q` | OK |
+| `docker compose --env-file infra/.env -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK; the worker receives `AI_RETRY_*` = 30 / 1800 / 5 |
+| `mvn -B test` | BUILD SUCCESS, **39 tests, 0 failures, 0 errors, 0 skipped** |
+| `python -m pytest` (venv) | **338 passed, 0 skipped** (was 275) |
+| `check_test_reports.py` | `test_ai_cooldown` 63, `test_ai_eval` 34, `test_backfill` 13, `test_persistence` 11; 0 skipped |
+
+The running worker container still uses the old image until it is rebuilt.
+
 ## AI safety hardening of the worker
 
 Date: 2026-12-10 · Status: **Implemented and validated; all suites green with 0 skipped tests. Not committed, not pushed.** `infra/.env` and `graphify-out/` were not touched. No secret value appears in this report.

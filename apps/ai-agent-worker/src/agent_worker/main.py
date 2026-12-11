@@ -49,18 +49,42 @@ def build_client(settings: Settings) -> redis.Redis:
     )
 
 
-def build_processor(settings: Settings) -> tuple[InvestigationProcessor, Callable[[], None]]:
-    """The processor selected by PROCESSOR_MODE, plus a function that releases its resources."""
+def build_processor(settings: Settings, redis_client: redis.Redis | None = None,
+                    ) -> tuple[InvestigationProcessor, Callable[[], None]]:
+    """The processor selected by PROCESSOR_MODE, plus a function that releases its resources.
+
+    ai mode (or legacy "gemini"): FallbackProcessor (if AI_FALLBACK=placeholder) -> CooldownGate (if a Redis
+    client is given; always in the worker) -> the AI_PROVIDER's processor (Gemini or DeepSeek through
+    LiteLLM). The gate sits inside the fallback, so during a cooldown the fallback answers at once without a
+    request to LiteLLM."""
     if settings.processor_mode == "placeholder":
         return PlaceholderInvestigationProcessor(), lambda: None
 
-    from agent_worker.ai_processor import FallbackProcessor, GeminiInvestigationProcessor, LiteLlmClient
+    from agent_worker.ai_cooldown import AiCooldown, BackoffPolicy, CooldownGate
+    from agent_worker.ai_processor import PROVIDER_PROCESSORS, FallbackProcessor, LiteLlmClient
 
     client = LiteLlmClient(settings.litellm_base_url, settings.litellm_master_key, settings.ai_request_timeout_s)
-    processor: InvestigationProcessor = GeminiInvestigationProcessor(client, settings.gemini_model)
+    processor: InvestigationProcessor = PROVIDER_PROCESSORS[settings.ai_provider](client, settings.ai_model_id)
+    if redis_client is not None:
+        policy = BackoffPolicy(settings.ai_retry_base_delay_s, settings.ai_retry_max_delay_s,
+                               settings.ai_retry_jitter_s)
+        processor = CooldownGate(processor, AiCooldown(redis_client, settings.key_prefix, policy))
     if settings.ai_fallback == "placeholder":
         processor = FallbackProcessor(processor, PlaceholderInvestigationProcessor())
     return processor, client.close
+
+
+def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
+    """One line naming the processor, the (normalized) mode and the provider; no keys."""
+    log.info("processor=%s mode=%s provider=%s ai_fallback=%s", processor.name, settings.processor_mode,
+             settings.ai_provider if settings.ai_enabled else "n/a",
+             settings.ai_fallback if settings.ai_enabled else "n/a")
+    if settings.legacy_processor_mode:
+        log.info("PROCESSOR_MODE=gemini is a legacy alias of 'ai' (provider from AI_PROVIDER); "
+                 "set PROCESSOR_MODE=ai")
+    if settings.ai_enabled:
+        log.info("ai retry: base=%gs max=%gs jitter=%gs", settings.ai_retry_base_delay_s,
+                 settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
 
 
 def main() -> int:
@@ -73,10 +97,9 @@ def main() -> int:
     stop = threading.Event()
     install_signal_handlers(stop)
 
-    processor, close_processor = build_processor(settings)
-    log.info("processor=%s mode=%s ai_fallback=%s", processor.name, settings.processor_mode,
-             settings.ai_fallback if settings.processor_mode != "placeholder" else "n/a")
     client = build_client(settings)
+    processor, close_processor = build_processor(settings, client)
+    log_startup(settings, processor)
     pool = build_pool(settings)
     consumer = StreamConsumer(client, settings, processor, PostgresInvestigationRepository(pool))
     try:

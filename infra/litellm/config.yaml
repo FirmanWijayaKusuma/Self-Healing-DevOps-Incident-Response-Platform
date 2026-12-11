@@ -1,12 +1,18 @@
-# LiteLLM gateway configuration (Compose profile `ai`). Contains no secrets: the Gemini API key and the
-# gateway master key are read from the container environment (`os.environ/...`), which Compose fills
+# LiteLLM gateway configuration (Compose profile `ai`). Contains no secrets: the provider API keys and
+# the gateway master key are read from the container environment (`os.environ/...`), which Compose fills
 # from the shell or from infra/.env (git-ignored).
 model_list:
-  # Provider wildcard: the worker sends `gemini/<GEMINI_MODEL>`, and only Gemini models are routable.
+  # Provider wildcards: the worker sends `<AI_PROVIDER>/<model>`; only these two providers are routable.
+  # AI_PROVIDER=gemini   -> gemini/<GEMINI_MODEL>
   - model_name: "gemini/*"
     litellm_params:
       model: "gemini/*"
       api_key: os.environ/GEMINI_API_KEY
+  # AI_PROVIDER=deepseek -> deepseek/<DEEPSEEK_MODEL> (e.g. deepseek/deepseek-flash)
+  - model_name: "deepseek/*"
+    litellm_params:
+      model: "deepseek/*"
+      api_key: os.environ/DEEPSEEK_API_KEY
 
 litellm_settings:
   # The worker owns retries (pending entry, XAUTOCLAIM); the gateway must not multiply them.
