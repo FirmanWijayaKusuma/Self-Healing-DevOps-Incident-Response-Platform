@@ -1,5 +1,29 @@
 # Claude Code Report
 
+## Commit: AI cooldown + DeepSeek provider
+
+Date: 2026-12-11 · Status: **Committed and pushed to `origin main`.** No secret value appears in this report. `infra/.env` was not changed and was not staged.
+
+- **Commit:** `ff8ae41c994953556424efe5c559f7b76a0336be`, "feat(worker): exponential AI cooldown and DeepSeek provider via LiteLLM". 16 files, +1513/−76. Pushed `497799f..ff8ae41`.
+- **One commit instead of two:** the cooldown and the DeepSeek changes overlap in the same files (`config.py`, `main.py`, `ai_processor.py`, `docker-compose.yml`, `.env.example`, `ci.yml`, docs). Splitting them would have meant an intermediate state that was never tested. Both changes are described in the commit body.
+- **DeepSeek smoke test**, done by the user before this commit: HTTP 200, investigation `COMPLETED`, `processor_version = litellm:deepseek/deepseek-flash`.
+- **Cleanup in this commit**
+  - `restart: unless-stopped` added to `postgres` and `redis`. All five services now restart with Docker Desktop.
+  - `PROCESSOR_MODE=ai` is the documented value. The legacy `gemini` is normalized to `ai` in `Settings`, so the worker logs `mode=ai provider=deepseek` plus a one-line hint, instead of `mode=gemini provider=deepseek`.
+  - New `main.log_startup()`. Three new tests: `test_deepseek_provider` now has 29.
+  - `README.md`, the worker README and `.env.example` were updated.
+- **Validation** (Docker Desktop running)
+  - Compose config: OK for the default profile and for `worker` + `ai`.
+  - `mvn -B test`: 39 tests, 0 failures, 0 skipped.
+  - pytest: **367 passed, 0 skipped**.
+  - Report checks: `InvestigationIntegrationTest` 9, `test_persistence` 11, `test_backfill` 13, `test_ai_eval` 34, `test_ai_cooldown` 63, `test_deepseek_provider` 29.
+- **Audit**
+  - `git diff --cached --check` is clean.
+  - No `infra/.env`, `graphify-out/`, `.venv/`, `target/`, cache or test-result files were staged.
+  - `.env.example` has empty `GEMINI_API_KEY=`, `DEEPSEEK_API_KEY=` and `LITELLM_MASTER_KEY=`.
+  - The staged blobs were compared with the three real local keys (Gemini, DeepSeek, master key): 0 matches.
+- **Left to the user:** in `infra/.env`, replace `PROCESSOR_MODE=gemini` with `PROCESSOR_MODE=ai`. The current value keeps working as an alias.
+
 ## DeepSeek Flash as an AI provider
 
 Date: 2026-12-10 · Status: **Implemented and validated. All suites are green with 0 skipped tests. Not committed, not pushed.** No secret value appears in this report. `infra/.env` was only read: key names and lengths, plus the non-secret settings `PROCESSOR_MODE`, `AI_PROVIDER` and `DEEPSEEK_MODEL`. It was not changed.
