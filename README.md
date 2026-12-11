@@ -170,6 +170,48 @@ curl 'localhost:8080/api/v1/ai-usage/summary?from=2026-12-01T00:00:00Z&to=2026-1
 The summary returns total requests, requests per outcome, token sums, average and p95 latency, the total
 estimated cost (and how many requests it covers), and the same figures per provider/model.
 
+### Remediation proposals (human approval; nothing is executed)
+
+With the AI processor, the model may add up to 3 `proposedActions` to its answer. Only actions from the
+catalog (allowlist) are kept; **no action is ever executed**: a person approves or rejects each proposal,
+and the decision is only recorded.
+
+| Action | Risk | Parameters (all required, nothing else allowed) |
+|--------|------|------------------------------------------------|
+| `RESTART_SERVICE` | MEDIUM | `targetService` |
+| `SCALE_UP` | MEDIUM | `targetService`, `replicas` (integer 1..10) |
+| `ROLLBACK_DEPLOYMENT` | HIGH | `targetService` |
+| `CLEAR_CACHE` | LOW | `targetService` |
+| `NOTIFY_ONCALL` | LOW | `targetService` |
+
+`targetService` must equal the incident's `serviceName`. The risk comes from the catalog, never from the
+model. An item outside the catalog or with invalid parameters is dropped and logged (the rule only, no
+model text); the investigation is still `COMPLETED`. The placeholder processor never proposes anything.
+The catalog exists twice in code, `RemediationAction.java` (core-api) and `agent_worker/remediation.py`
+(worker); a worker test compares both with each other and with the V5 CHECK constraints.
+
+Proposals are stored in `remediation_proposals` (Flyway V5) in the same transaction as their
+investigation, with one `audit_logs` row each (actor `ai-agent-worker`). They expire after
+`REMEDIATION_PROPOSAL_TTL_HOURS` (default 24, worker setting).
+
+```sh
+curl localhost:8080/api/v1/incidents/<incident-id>/remediations
+curl -X POST localhost:8080/api/v1/remediations/<proposal-id>/approve -H 'Content-Type: application/json'   -d '{"actor": "alice"}'                      # HIGH risk: a "reason" is required as well
+curl -X POST localhost:8080/api/v1/remediations/<proposal-id>/reject -H 'Content-Type: application/json'   -d '{"actor": "alice", "reason": "Restart would drop in-flight payments"}'
+curl localhost:8080/api/v1/incidents/<incident-id>/audit-log
+```
+
+Rules: only a `PROPOSED` proposal can be decided, once (conditional `UPDATE ... WHERE status =
+'PROPOSED'`: of two concurrent approvals one gets 200, the other 409). Past `expires_at` a proposal is
+reported as `EXPIRED` and approving or rejecting it answers 409 (the first such attempt also marks it
+`EXPIRED` in the table, with an audit row by `core-api`). `actor` is always required; `reason` is required
+to reject and to approve a HIGH-risk action (400 otherwise). The status change and its audit row are
+written in one transaction; `audit_logs` is append-only (a trigger refuses UPDATE and DELETE).
+
+**No authentication yet.** `actor` is taken from the request body as-is, so anyone who can reach the API
+can approve as anyone. This is acceptable for the demo stage only; real authentication and authorization
+must come before any action is executed.
+
 ### Health semantics
 
 | Probe | Checks | Redis down | PostgreSQL down |
@@ -177,7 +219,7 @@ estimated cost (and how many requests it covers), and the same figures per provi
 | core-api `/actuator/health` (diagnostic) | all components | 503, `redis: DOWN` | 503 |
 | core-api `/actuator/health/liveness` | process state | 200 | 200 |
 | core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
-| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + consumer group, PostgreSQL + `investigations` | unhealthy | unhealthy |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + consumer group, PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs` (V3, V5) | unhealthy | unhealthy |
 
 core-api does not need Redis to serve requests: the outbox keeps every event and retries until Redis is
 back. The worker cannot do anything without either dependency, so both are mandatory for it.
@@ -193,6 +235,10 @@ back. The worker cannot do anything without either dependency, so both are manda
 | GET    | `/api/v1/incidents/{id}`   | 200, or 404 problem+json when missing                 |
 | GET    | `/api/v1/incidents/{id}/investigation` | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
 | GET    | `/api/v1/ai-usage/summary?from=&to=` | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
+| GET    | `/api/v1/incidents/{id}/remediations` | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
+| POST   | `/api/v1/remediations/{id}/approve` | Body `{"actor", "reason"}`; 200; 400 blank `actor` or missing `reason` for HIGH risk; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision only |
+| POST   | `/api/v1/remediations/{id}/reject` | Body `{"actor", "reason"}` (`reason` required); 200; 400; 404; 409 already decided / expired |
+| GET    | `/api/v1/incidents/{id}/audit-log` | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`) in insertion order; 404 `Incident not found` |
 
 ```sh
 curl -X POST localhost:8080/api/v1/incidents -H 'Content-Type: application/json' -d '{
@@ -347,13 +393,15 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai config 
 
 What the suites cover:
 
-- **Java (57 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
+- **Java (99 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
-  the usage summary), `HealthIntegrationTest`, and
+  the usage summary), `RemediationIntegrationTest` (12 tests: V5 schema, approve/reject with audit rows,
+  reason rules, expiry, a real concurrent double approval with one 200 and one 409, append-only
+  audit_logs), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (426 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (498 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
   (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
@@ -361,6 +409,10 @@ What the suites cover:
   `tests/test_ai_usage.py` (48 tests) covers usage parsing, latency, cost estimates and best-effort
   recording; `tests/test_ai_usage_persistence.py` (11 tests) writes `ai_usage` rows to a Testcontainers
   PostgreSQL with V1..V4 applied (and checks the worker without V4);
+  `tests/test_remediation.py` (62 tests) covers the catalog, parameter validation, `proposedActions`
+  handling and its logs, and compares the catalog with `RemediationAction.java` and the V5 constraints;
+  `tests/test_remediation_persistence.py` (10 tests) stores proposals and audit rows in a Testcontainers
+  PostgreSQL with V1..V5 (atomic with the investigation, no duplicates on retry, append-only audit_logs);
   `tests/test_deepseek_provider.py` (29 tests) covers DeepSeek as the provider (model
   `deepseek/deepseek-flash`, `processor_version`, sanitizer, schema, retry limit, dead-letter,
   cooldown, fallback, and that the provider key reaches only the gateway);
@@ -393,8 +445,9 @@ passing green with skipped integration tests. When adding integration tests, rai
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
 no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
 `LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
-throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29` and `tests.test_ai_usage_persistence=11`,
-and the Java check `AiUsageIntegrationTest=7`. The
+throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
+`tests.test_remediation_persistence=10`, and the Java check `AiUsageIntegrationTest=7` and
+`RemediationIntegrationTest=12`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.
 

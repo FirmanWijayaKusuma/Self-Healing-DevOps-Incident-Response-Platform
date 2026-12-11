@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from agent_worker.models import IncidentCreatedEvent, Severity
+from agent_worker.remediation import ProposedAction
 
 PROCESSOR_NAME = "deterministic-placeholder-v1"
 
@@ -90,6 +91,9 @@ class InvestigationResult(BaseModel):
     confidence: float | None = None  # 0..1; None = not assessed
     processor: str = PROCESSOR_NAME
     ai_generated: bool = False
+    # Validated remediation proposals (catalog in agent_worker.remediation). Only the AI processor fills
+    # this; the placeholder never proposes actions.
+    proposed_actions: tuple[ProposedAction, ...] = ()
 
 
 class InvestigationProcessor(Protocol):

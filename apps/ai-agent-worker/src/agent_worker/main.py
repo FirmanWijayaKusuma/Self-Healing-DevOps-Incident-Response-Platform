@@ -93,6 +93,8 @@ def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
             "off (AI_PRICE_INPUT_PER_MTOK_USD / AI_PRICE_OUTPUT_PER_MTOK_USD not set)")
         log.info("ai retry: base=%gs max=%gs jitter=%gs", settings.ai_retry_base_delay_s,
                  settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
+        log.info("remediation proposals: stored for human approval (never executed), expire after %dh",
+                 settings.remediation_proposal_ttl_hours)
 
 
 def main() -> int:
@@ -110,7 +112,8 @@ def main() -> int:
     usage = BestEffortUsageRecorder(PostgresUsageRepository(pool))
     processor, close_processor = build_processor(settings, client, usage)
     log_startup(settings, processor)
-    consumer = StreamConsumer(client, settings, processor, PostgresInvestigationRepository(pool))
+    repository = PostgresInvestigationRepository(pool, settings.remediation_proposal_ttl_hours)
+    consumer = StreamConsumer(client, settings, processor, repository)
     try:
         consumer.run(stop)
         return 0

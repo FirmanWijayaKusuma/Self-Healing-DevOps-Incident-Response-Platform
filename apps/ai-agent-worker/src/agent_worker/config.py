@@ -76,6 +76,9 @@ class Settings:
     ai_price_input_per_mtok_usd: str = ""
     ai_price_cached_input_per_mtok_usd: str = ""
     ai_price_output_per_mtok_usd: str = ""
+    # Remediation proposals expire this many hours after they are stored (expires_at); core-api refuses to
+    # approve an expired proposal. 1..720 (30 days).
+    remediation_proposal_ttl_hours: int = 24
     # True when PROCESSOR_MODE was given as the legacy "gemini" (normalized to "ai"); not a constructor arg.
     legacy_processor_mode: bool = field(default=False, init=False, compare=False)
 
@@ -84,6 +87,9 @@ class Settings:
                      "lock_ttl_ms", "max_delivery_attempts", "reconnect_max_attempts"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if not 1 <= self.remediation_proposal_ttl_hours <= 720:
+            raise ValueError("REMEDIATION_PROPOSAL_TTL_HOURS must be between 1 and 720, "
+                             f"got {self.remediation_proposal_ttl_hours}")
         if self.claim_min_idle_ms < 0:
             raise ValueError(f"claim_min_idle_ms must not be negative, got {self.claim_min_idle_ms}")
         if self.reconnect_initial_delay_s < 0 or self.reconnect_max_delay_s < self.reconnect_initial_delay_s:
@@ -211,4 +217,5 @@ class Settings:
             ai_price_input_per_mtok_usd=get("AI_PRICE_INPUT_PER_MTOK_USD", ""),
             ai_price_cached_input_per_mtok_usd=get("AI_PRICE_CACHED_INPUT_PER_MTOK_USD", ""),
             ai_price_output_per_mtok_usd=get("AI_PRICE_OUTPUT_PER_MTOK_USD", ""),
+            remediation_proposal_ttl_hours=int(get("REMEDIATION_PROPOSAL_TTL_HOURS", "24")),
         )

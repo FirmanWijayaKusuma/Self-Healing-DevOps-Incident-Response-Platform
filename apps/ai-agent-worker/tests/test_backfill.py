@@ -315,7 +315,7 @@ def test_unreachable_database_exits_1(monkeypatch, capsys, args):
 
 def test_schema_without_v3_is_reported_as_unavailable(settings, capsys):
     with psycopg.connect(settings.postgres_conninfo, autocommit=True) as conn:
-        conn.execute("DROP TABLE investigations")
+        conn.execute("DROP TABLE investigations CASCADE")  # V5 references it
 
     code, _ = run()
 

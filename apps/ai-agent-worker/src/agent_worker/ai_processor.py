@@ -13,6 +13,10 @@ Failure classes (how the consumer treats them is described in agent_worker.redis
   JSON object, breaks the schema, or echoes the instructions. Counts as an attempt; never stored as a
   COMPLETED investigation, and the fallback is not used for it.
 
+Remediation proposals (optional `proposedActions`, catalog in agent_worker.remediation): an item outside the
+catalog or with invalid parameters is dropped and logged (rule only, no content); the investigation itself
+stays valid. Only a rationale that repeats the instructions rejects the whole answer, like any other leak.
+
 Logging: neither the prompt nor the model's answer is ever logged or put into an exception message (error
 messages name the problem and the field, never the content). The Gemini API key is only known to the
 gateway; the worker authenticates with LITELLM_MASTER_KEY.
@@ -51,11 +55,12 @@ from agent_worker.processor import (
     InvestigationResult,
     ProcessorUnavailableError,
 )
+from agent_worker.remediation import MAX_PROPOSED_ACTIONS, MAX_RATIONALE_CHARS, parse_proposals, prompt_catalog
 from agent_worker.sanitizer import incident_context, redact
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 MAX_OUTPUT_TOKENS = 4_096       # generous: Gemini thinking models count reasoning tokens against this limit
 MAX_RESPONSE_CHARS = 16_000     # longer answers are rejected before parsing
 DATA_OPEN = "<incident_data>"
@@ -76,7 +81,8 @@ Fields: source, serviceName, severity (CRITICAL|HIGH|MEDIUM|LOW), title, and opt
 errorType, logExcerpt and truncated (names of fields that were shortened). Sensitive values were replaced
 by [REDACTED], [EMAIL], [PHONE], [IP], [NUMBER]; suspicious instructions by [FILTERED].
 
-Answer with one JSON object and nothing else (no markdown, no prose), with exactly these keys:
+Answer with one JSON object and nothing else (no markdown, no prose), with exactly these keys
+(proposedActions may be omitted):
 {{
   "summary": string, one or two sentences describing the incident and its likely impact,
   "rootCause": string or null, the most likely root cause; null if the data does not support one,
@@ -84,8 +90,13 @@ Answer with one JSON object and nothing else (no markdown, no prose), with exact
   "recommendedActions": array of 1 to 6 short, concrete next steps for the on-call engineer,
   "priority": "P1" | "P2" | "P3" | "P4" (P1 = critical user impact, P4 = minor),
   "category": short lowercase label such as availability, error-rate, latency, capacity,
-              configuration, dependency, security or unclassified
+              configuration, dependency, security or unclassified,
+  "proposedActions": array of at most {MAX_PROPOSED_ACTIONS} remediation proposals; [] when none is justified
 }}
+A remediation proposal is only a suggestion: a human approves or rejects it, nothing runs automatically.
+Each item is {{"actionType": string, "parameters": object, "rationale": one or two sentences}}.
+Only these actions exist, each at most once; targetService must be exactly the incident's serviceName:
+{prompt_catalog()}
 Do not invent facts that are not in the incident data."""
 
 USER_TEMPLATE = (
@@ -120,6 +131,9 @@ class AiInvestigation(BaseModel):
         alias="recommendedActions", min_length=1, max_length=10)
     priority: Literal["P1", "P2", "P3", "P4"]
     category: Annotated[_Text, StringConstraints(max_length=50, to_lower=True)]
+    # Optional and checked item by item afterwards (agent_worker.remediation.parse_proposals): a bad
+    # proposal is dropped, it does not make the whole answer invalid.
+    proposed_actions: Any = Field(default=None, alias="proposedActions")
 
     @field_validator("category")
     @classmethod
@@ -176,7 +190,11 @@ def parse_ai_investigation(content: str) -> AiInvestigation:
 
 
 def _texts(ai: AiInvestigation) -> list[str]:
-    return [ai.summary, ai.root_cause or "", ai.category, *ai.recommended_actions]
+    rationales = []
+    if isinstance(ai.proposed_actions, list):
+        rationales = [item["rationale"] for item in ai.proposed_actions
+                      if isinstance(item, dict) and isinstance(item.get("rationale"), str)]
+    return [ai.summary, ai.root_cause or "", ai.category, *ai.recommended_actions, *rationales]
 
 
 _LEAK_PROBES = tuple(
@@ -357,6 +375,9 @@ class LiteLlmInvestigationProcessor:
             raise
         self._record(event, UsageOutcome.SUCCESS, completion.http_status, completion.usage, started)
         payload = event.payload
+        proposals, problems = parse_proposals(ai.proposed_actions, payload.service_name)
+        for problem in problems:
+            log.warning("proposed action dropped event_id=%s: %s", event.envelope.event_id, problem)
         # The answer is redacted as well: a model may echo or invent credential-like strings.
         return InvestigationResult(
             event_id=event.envelope.event_id,
@@ -371,6 +392,9 @@ class LiteLlmInvestigationProcessor:
             confidence=ai.confidence,
             processor=self.name,
             ai_generated=True,
+            proposed_actions=tuple(
+                proposal.model_copy(update={"rationale": redact(proposal.rationale)[:MAX_RATIONALE_CHARS]})
+                for proposal in proposals),
         )
 
     def _record(self, event: IncidentCreatedEvent, outcome: UsageOutcome, http_status: int | None,

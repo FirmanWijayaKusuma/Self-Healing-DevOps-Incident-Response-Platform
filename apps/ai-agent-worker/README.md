@@ -120,6 +120,31 @@ empty cached price prices cache hits as normal input. No row during a cooldown o
 A failed write (database down, V4 missing, constraint) logs one WARNING per 5 minutes (error class and
 first line only) and changes nothing else.
 
+**Remediation proposals** (`agent_worker/remediation.py`). The answer may contain an optional
+`proposedActions` array (prompt `v3`): at most 3 items `{actionType, parameters, rationale}`. Nothing is
+executed; core-api lets a person approve or reject each proposal.
+
+- The catalog (allowlist) is `CATALOG`: `RESTART_SERVICE` (MEDIUM), `SCALE_UP` (MEDIUM, `replicas`
+  1..10), `ROLLBACK_DEPLOYMENT` (HIGH), `CLEAR_CACHE` (LOW), `NOTIFY_ONCALL` (LOW). Every action needs
+  `targetService` equal to the incident's `serviceName`; listed parameters are required, other keys are
+  refused. The risk is taken from the catalog, never from the model.
+- A bad item (unknown action, invalid parameters, wrong shape, duplicate action, empty or over-long
+  rationale, beyond the third) is dropped and logged as `proposed action dropped event_id=… item N:
+  <rule>`, never with model text. A non-array `proposedActions` is ignored the same way. The
+  investigation stays valid and is stored as `COMPLETED`.
+- The rationale is redacted like the other fields. A rationale that repeats the system instructions
+  rejects the whole answer (`INVALID_OUTPUT`), like any other prompt leak.
+- The placeholder (and the fallback answer) never proposes anything.
+- Storage: `PostgresInvestigationRepository.save` inserts the investigation, then its proposals
+  (`remediation_proposals`, Flyway V5, `status = PROPOSED`, `expires_at = now() +
+  REMEDIATION_PROPOSAL_TTL_HOURS`) and one `audit_logs` row per proposal (`action = PROPOSED`, actor
+  `ai-agent-worker`), all in one transaction. Proposals are written only when the investigation row was
+  created, so a redelivered event adds nothing; `UNIQUE (investigation_id, action_type)` with `ON
+  CONFLICT DO NOTHING` is the second guard. A proposal the database refuses rolls the investigation back
+  too (dead-lettered as `unstorable`).
+- `RemediationAction.java` in core-api is the same catalog; `tests/test_remediation.py` compares the two
+  and the V5 CHECK constraints, so they cannot drift apart silently.
+
 **Secrets.** The worker never sees `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`; only the LiteLLM container
 does (`infra/litellm/config.yaml` routes `gemini/*` and `deepseek/*` with `os.environ/...` keys). The worker uses
 `LITELLM_MASTER_KEY` (kept out of `Settings`' repr). The prompt and model answers are not logged by the
@@ -167,8 +192,8 @@ incident.created stream
 - **Ack only on success**: failed processing or a failed database write is not acknowledged. The entry
   stays in the group's pending list and is reclaimed by `XAUTOCLAIM` after `CLAIM_MIN_IDLE_MS`.
 - **Readiness**: before polling (and after every outage) the worker checks Redis (ping + consumer
-  group) and PostgreSQL (connection + table `investigations` exists). Until core-api has applied
-  Flyway V3, the worker waits. (In Compose it also starts only after core-api is healthy.)
+  group) and PostgreSQL (connection + tables `investigations` (V3), `remediation_proposals` and
+  `audit_logs` (V5) exist). Until core-api has applied the migrations, the worker waits. (In Compose it also starts only after core-api is healthy.)
 - **Connection loss (Redis or PostgreSQL)**: the redis-py built-in retry is turned off (it silently
   retries 10 times in redis-py 8, which hid outages from the logs), and the PostgreSQL pool times out
   after `POSTGRES_CONNECT_TIMEOUT_S`. The worker loop owns reconnects with exponential backoff (1 s,
@@ -224,6 +249,7 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `AI_PRICE_INPUT_PER_MTOK_USD` | empty (USD per million input tokens, from the provider's pricing page; empty = no cost estimate) |
 | `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` | empty (cache-hit input tokens; empty = priced as normal input) |
 | `AI_PRICE_OUTPUT_PER_MTOK_USD` | empty (USD per million output tokens; empty = no cost estimate) |
+| `REMEDIATION_PROPOSAL_TTL_HOURS` | `24` (1..720; a remediation proposal can be approved this long after it is stored) |
 
 The code defaults for the three prices are empty; `infra/.env.example` ships the deepseek-flash **peak**
 prices 0.3 / 0.006 / 1.2 (an upper bound; off-peak 0.15 / 0.003 / 0.6).
@@ -317,6 +343,12 @@ settings validation.
 states the expected outcome, what the request must and must not contain, and the stored result. Fake
 secrets are written as `{{FAKE_*}}` placeholders and expanded at test time, so the fixture files hold
 none. `tests/conftest.py` blocks all real HTTP transports, so the suite can never call Gemini.
+
+`tests/test_remediation.py` covers the catalog, parameter validation, `proposedActions` handling (dropped
+items, clean logs, redaction, leaks, placeholder and fallback), the TTL setting, and compares the catalog
+with core-api's `RemediationAction.java` and Flyway V5. `tests/test_remediation_persistence.py` stores
+proposals in a Testcontainers PostgreSQL with V1..V5: atomic with the investigation, no duplicates on
+retry, rollback when a proposal is refused, append-only `audit_logs`, readiness without V5.
 
 `tests/test_ai_cooldown.py` drives the cooldown with a fake clock and fixed or seeded jitter: backoff
 sequence and cap, jitter bounds, `Retry-After` (seconds and HTTP date) and Gemini `retryDelay`, 429 /

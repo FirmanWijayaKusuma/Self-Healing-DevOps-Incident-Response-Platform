@@ -1,6 +1,6 @@
 """PostgresInvestigationRepository against real PostgreSQL (Testcontainers).
 
-The schema comes from core-api's Flyway scripts (V1..V3), applied in order, so this test checks the
+The schema comes from core-api's Flyway scripts (all of them, V1..V5), applied in order, so this test checks the
 worker against the exact table the Java service creates and reads. Skipped when Docker is unavailable.
 """
 
@@ -27,6 +27,7 @@ from agent_worker.models import Severity
 from agent_worker.processor import PROCESSOR_NAME, InvestigationResult
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "core-api" / "src" / "main" / "resources" / "db" / "migration"
+LATEST_MIGRATION = 5
 
 
 def _docker_available() -> bool:
@@ -75,7 +76,7 @@ def _apply_migrations(conninfo: str, up_to: int) -> None:
 @pytest.fixture
 def settings(postgres) -> Settings:
     settings = _settings(postgres)
-    _apply_migrations(settings.postgres_conninfo, up_to=3)
+    _apply_migrations(settings.postgres_conninfo, up_to=LATEST_MIGRATION)
     return settings
 
 

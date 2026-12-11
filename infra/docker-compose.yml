@@ -106,6 +106,7 @@ services:
       AI_PRICE_INPUT_PER_MTOK_USD: ${AI_PRICE_INPUT_PER_MTOK_USD:-}
       AI_PRICE_CACHED_INPUT_PER_MTOK_USD: ${AI_PRICE_CACHED_INPUT_PER_MTOK_USD:-}
       AI_PRICE_OUTPUT_PER_MTOK_USD: ${AI_PRICE_OUTPUT_PER_MTOK_USD:-}
+      REMEDIATION_PROPOSAL_TTL_HOURS: ${REMEDIATION_PROPOSAL_TTL_HOURS:-24}  # hours a remediation proposal can be approved
     depends_on:
       redis:
         condition: service_healthy

@@ -2,6 +2,11 @@
 
 PostgreSQL is the source of truth for idempotency: the UNIQUE(event_id) constraint guarantees that
 a duplicate event never creates a second investigation, whatever happens in Redis.
+
+Remediation proposals (table `remediation_proposals`, Flyway V5) and one `audit_logs` row per proposal are
+written in the same transaction as their investigation, and only when that investigation was created: a
+retried or duplicate event therefore never adds proposals, and a failing proposal insert rolls the
+investigation back too (nothing half-stored).
 """
 
 from __future__ import annotations
@@ -23,6 +28,10 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 from agent_worker.config import Settings
 from agent_worker.models import InvalidEventError
 from agent_worker.processor import InvestigationResult
+from agent_worker.remediation import ProposedAction
+
+AUDIT_ACTOR = "ai-agent-worker"
+PROPOSAL_ENTITY = "REMEDIATION_PROPOSAL"
 
 
 class DatabaseUnavailableError(RuntimeError):
@@ -44,6 +53,22 @@ class SaveResult(StrEnum):
 
 
 @dataclass(frozen=True)
+class ProposalRecord:
+    """One row of `remediation_proposals` (status PROPOSED; expires_at is set by the repository)."""
+
+    id: UUID
+    action_type: str
+    risk_level: str
+    parameters: dict
+    rationale: str
+
+    @classmethod
+    def of(cls, proposal: ProposedAction) -> ProposalRecord:
+        return cls(id=uuid.uuid4(), action_type=proposal.action_type, risk_level=proposal.risk_level.value,
+                   parameters=dict(proposal.parameters), rationale=proposal.rationale)
+
+
+@dataclass(frozen=True)
 class InvestigationRecord:
     """One row of `investigations`. Field names follow the column names."""
 
@@ -58,6 +83,7 @@ class InvestigationRecord:
     priority: str | None
     category: str | None
     processor_version: str
+    proposals: tuple[ProposalRecord, ...] = ()
 
     @classmethod
     def completed(cls, result: InvestigationResult) -> InvestigationRecord:
@@ -78,6 +104,7 @@ class InvestigationRecord:
             priority=result.priority,
             category=result.category,
             processor_version=result.processor,
+            proposals=tuple(ProposalRecord.of(proposal) for proposal in result.proposed_actions),
         )
 
     @classmethod
@@ -120,10 +147,26 @@ _INSERT = """
     RETURNING id
 """
 
+_INSERT_PROPOSAL = """
+    INSERT INTO remediation_proposals
+        (id, incident_id, investigation_id, action_type, parameters, risk_level, rationale, status, expires_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, 'PROPOSED', now() + make_interval(hours => %s))
+    ON CONFLICT (investigation_id, action_type) DO NOTHING
+    RETURNING id
+"""
+
+_INSERT_AUDIT = """
+    INSERT INTO audit_logs (incident_id, entity_type, entity_id, action, actor, details)
+    VALUES (%s, %s, %s, 'PROPOSED', %s, %s)
+"""
+
+REQUIRED_TABLES = (("investigations", "V3"), ("remediation_proposals", "V5"), ("audit_logs", "V5"))
+
 
 class PostgresInvestigationRepository:
-    def __init__(self, pool: ConnectionPool) -> None:
+    def __init__(self, pool: ConnectionPool, proposal_ttl_hours: int = 24) -> None:
         self._pool = pool
+        self._proposal_ttl_hours = proposal_ttl_hours
 
     @contextmanager
     def _connection(self) -> Iterator[psycopg.Connection]:
@@ -135,7 +178,7 @@ class PostgresInvestigationRepository:
             raise DatabaseUnavailableError(f"{type(exc).__name__}: {exc}") from exc
         except errors.UndefinedTable as exc:
             raise DatabaseUnavailableError(
-                "table 'investigations' does not exist; core-api must apply Flyway migration V3") from exc
+                f"{exc.diag.message_primary}; core-api must apply the Flyway migrations (V3, V5)") from exc
 
     def exists_for_event(self, event_id: UUID) -> bool:
         with self._connection() as conn:
@@ -151,6 +194,8 @@ class PostgresInvestigationRepository:
         try:
             with self._connection() as conn:
                 inserted = conn.execute(_INSERT, params).fetchone()
+                if inserted is not None:
+                    self._insert_proposals(conn, record)
         except errors.ForeignKeyViolation as exc:
             raise UnstorableInvestigationError(
                 f"incident {record.incident_id} does not exist in PostgreSQL") from exc
@@ -158,12 +203,28 @@ class PostgresInvestigationRepository:
             raise UnstorableInvestigationError(f"investigation rejected by database: {exc}") from exc
         return SaveResult.CREATED if inserted is not None else SaveResult.ALREADY_EXISTS
 
+    def _insert_proposals(self, conn: psycopg.Connection, record: InvestigationRecord) -> None:
+        """Same transaction as the investigation. ON CONFLICT: an action is proposed once per investigation."""
+        for proposal in record.proposals:
+            row = conn.execute(_INSERT_PROPOSAL, (
+                proposal.id, record.incident_id, record.id, proposal.action_type, Jsonb(proposal.parameters),
+                proposal.risk_level, proposal.rationale, self._proposal_ttl_hours)).fetchone()
+            if row is None:
+                continue
+            details = {"actionType": proposal.action_type, "riskLevel": proposal.risk_level,
+                       "parameters": proposal.parameters, "investigationId": str(record.id),
+                       "eventId": str(record.event_id), "processorVersion": record.processor_version}
+            conn.execute(_INSERT_AUDIT, (record.incident_id, PROPOSAL_ENTITY, proposal.id, AUDIT_ACTOR,
+                                         Jsonb(details)))
+
     def check_ready(self) -> None:
         with self._connection() as conn:
-            row = conn.execute("SELECT to_regclass('public.investigations') IS NOT NULL").fetchone()
-        if not row or not row[0]:
+            missing = [(table, version) for table, version in REQUIRED_TABLES
+                       if not conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{table}",)).fetchone()[0]]
+        if missing:
+            tables = ", ".join(f"'{table}' ({version})" for table, version in missing)
             raise DatabaseUnavailableError(
-                "table 'investigations' does not exist yet; start core-api once so Flyway applies V3")
+                f"table(s) {tables} do not exist yet; start core-api once so Flyway applies the migrations")
 
 
 def build_pool(settings: Settings) -> ConnectionPool:

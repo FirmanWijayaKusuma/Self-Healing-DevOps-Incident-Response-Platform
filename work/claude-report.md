@@ -1,5 +1,105 @@
 # Claude Code Report
 
+## Task 005a: remediation proposals with human approval and audit log
+
+Date: 2026-12-11 · Status: **Implemented and validated. Docker Desktop was running and all suites are green with 0 skipped tests. Not committed, not pushed (review pending).** Nothing is executed in this task: an approval only records the decision. `infra/.env` and `graphify-out/` were not touched. No secret value appears in this report.
+
+### 1. Change
+
+- **Catalog (allowlist), defined in code on both sides:**
+  - `RemediationAction.java` (core-api) and `agent_worker/remediation.py` (worker) hold the same catalog:
+    - `RESTART_SERVICE` (MEDIUM);
+    - `SCALE_UP` (MEDIUM; `replicas` integer 1..10);
+    - `ROLLBACK_DEPLOYMENT` (HIGH);
+    - `CLEAR_CACHE` (LOW);
+    - `NOTIFY_ONCALL` (LOW).
+  - Every action requires `targetService` equal to the incident's `serviceName`. The listed parameters are required; other keys are refused. Booleans and decimals are not integers.
+  - Both sides apply the same rules with the same messages.
+  - `test_java_catalog_equals_python_catalog` parses the Java enum (one constant per line, a documented format) and compares it with the Python catalog. `test_v5_check_constraints_list_the_catalog` compares both with the V5 CHECK constraints.
+  - A mutation check on a temporary copy confirmed that a changed risk, a changed range, an added action and an unparsable line are all detected.
+- **Flyway V5** (`V5__create_remediation_proposals_and_audit_logs.sql`); V1–V4 are unchanged.
+  - `remediation_proposals`:
+    - all requested columns; FKs to `incidents` and `investigations`;
+    - `UNIQUE (investigation_id, action_type)`;
+    - CHECKs on action type, risk level, status, `parameters` being an object, rationale length, decision consistency (actor/time exactly for APPROVED/REJECTED; REJECTED needs a reason) and `expires_at > created_at`.
+  - `audit_logs`:
+    - `id BIGINT IDENTITY`, `incident_id` (FK, nullable), `entity_type`, `entity_id`, `action`, `actor`, `details JSONB`, `created_at`;
+    - append-only: the code only inserts, and a trigger refuses UPDATE and DELETE.
+- **Worker:**
+  - Schema and prompt:
+    - optional `proposedActions` in the AI schema;
+    - prompt `v3` lists the catalog, generated from `CATALOG`.
+  - Item-by-item validation: an unknown action, invalid parameters, a wrong shape, a duplicate, an empty or over-long rationale, or an item beyond the third is dropped. Each dropped item is logged as `proposed action dropped event_id=… item N: <rule>`, without model text. The investigation stays `COMPLETED`.
+  - Rationales are redacted. A rationale that repeats the system prompt rejects the whole answer, like any other leak.
+  - `save()` writes the investigation, its proposals and one `audit_logs` row each (actor `ai-agent-worker`) in one transaction. Proposals are written only when the investigation was created.
+  - New setting `REMEDIATION_PROPOSAL_TTL_HOURS` (default 24, 1..720), in Compose and `.env.example`.
+  - Readiness now also requires the V5 tables.
+  - The placeholder and the fallback never propose.
+  - Sanitizer, cooldown, retry limit and `ai_usage` are unchanged.
+- **core-api** (package `remediation`): `GET /api/v1/incidents/{id}/remediations`, `POST /api/v1/remediations/{id}/approve|reject` (body `{actor, reason}`), `GET /api/v1/incidents/{id}/audit-log`. The existing incident, investigation and ai-usage endpoints are unchanged.
+- **CI:** `--expect RemediationIntegrationTest=12` and `--expect tests.test_remediation_persistence=10`.
+- **Docs:** README (section, endpoints, catalog, the demo-only actor warning, test counts), worker README, `docs/architecture.md` (V5 schema, decision flow, no-auth note, roadmap).
+
+### 2. Design decisions (for review)
+
+1. **Retries cannot duplicate.** Proposals are inserted only if the investigation row was inserted (`ON CONFLICT DO NOTHING RETURNING id`). `UNIQUE (investigation_id, action_type)` with `ON CONFLICT DO NOTHING` is the second guard. A proposal the database refuses rolls the investigation back too; the event is dead-lettered as `unstorable`.
+2. **Proposals never fail an investigation.** This covers a bad item, more than 3 items, or a non-array value. The only exception is a prompt leak in a rationale, which is treated as a successful injection.
+3. **The risk level comes from the catalog, never from the model.** A model-supplied `riskLevel` key makes the item invalid. On approval, core-api requires a reason if either the catalog or the stored row says HIGH.
+4. **Expiry:**
+   - The worker sets `expires_at` with the database clock; core-api compares with the database clock in the conditional UPDATE.
+   - Reads report an expired PROPOSED row as `EXPIRED` without writing anything.
+   - The first approve or reject attempt after expiry marks it `EXPIRED` in the table, with an audit row by `core-api` (`attemptedBy`, `attemptedDecision`), and answers 409. That transaction is committed through `noRollbackFor`.
+   - There is no background job yet.
+5. **Concurrency:** `UPDATE … WHERE id = ? AND status = 'PROPOSED' AND expires_at > now()`.
+   - The second of two concurrent approvals waits on the row lock, re-checks the condition, changes nothing and answers 409.
+   - The test makes the race real: it holds the row lock until both requests are waiting in PostgreSQL on that UPDATE, then releases it.
+6. **Approval re-validates** the stored parameters against the Java catalog and the incident's `serviceName`; a mismatch answers 409 `Remediation proposal not valid`. Rejecting such a proposal is still allowed.
+7. **`audit_logs.id` is an identity column, not a UUID.** Rows written in one transaction share `created_at`, so the identity gives the history a stable order.
+8. **Order of checks on a decision:** blank actor 400 → unknown proposal 404 → missing reason 400 → (approve) catalog check 409 → conditional UPDATE → 409 already decided / expired. A reject without a reason on an already decided proposal therefore answers 400, not 409.
+9. **No authentication.** `actor` comes from the body (trimmed, max 100 chars). This is documented in README and architecture as demo-only.
+
+### 3. Validation (Docker Desktop running)
+
+| Check | Result |
+|-------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK; the worker gets `REMEDIATION_PROPOSAL_TTL_HOURS=24` |
+| `cd apps/core-api && mvn -B test` | **99 tests, 99 passed, 0 failed, 0 skipped** (57 before + 42 new) |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **498 passed, 0 skipped** (426 before + 72 new) |
+| `check_test_reports.py` with all CI `--expect` values | all OK, incl. `RemediationIntegrationTest=12`, `tests.test_remediation_persistence=10` |
+| Secret scan (working tree vs. real `infra/.env` values) | 0 matches |
+
+New tests:
+- `RemediationActionTest` (20 tests).
+- `RemediationControllerTest` (10 tests).
+- `RemediationIntegrationTest` (12 tests: approve/reject with audit, reject without reason, HIGH without reason, already decided, expired, concurrent double approval 200/409, catalog mismatch, append-only trigger, V5 constraints).
+- `tests/test_remediation.py` (62 tests).
+- `tests/test_remediation_persistence.py` (10 tests: atomic storage, TTL, retry without duplicates, rollback, every catalog action, append-only, readiness without V5, end-to-end with mocked DeepSeek, placeholder).
+
+No real DeepSeek or Gemini call is made; LiteLLM is mocked.
+
+Existing tests adjusted:
+- `tests/test_persistence.py` now applies all migrations (readiness requires V5).
+- `tests/test_backfill.py` drops `investigations` with `CASCADE`, because V5 references that table.
+
+### 4. Blockers / open points
+
+- No blockers.
+- To deploy, core-api must start once so Flyway applies V5. Until then the worker reports not ready and waits.
+- Deployed workers use prompt `v3`. The smoke test with real DeepSeek is below.
+
+### 5. Smoke test with real DeepSeek (run by the user after deployment)
+
+No secret value appears here. `infra/.env` was not changed.
+
+- Incident "checkout pods OOMKilled after deploy v2.14.0" → investigation `COMPLETED` (P1, availability, `processor_version = litellm:deepseek/deepseek-flash`).
+- 1 proposal: `ROLLBACK_DEPLOYMENT`, risk `HIGH`, `targetService=checkout`, status `PROPOSED`.
+- Approve (HIGH) without `reason` → 400.
+- Approve with `reason` → 200, `APPROVED`, `decidedBy=firman`.
+- Second approve → 409; reject after approve → 409.
+- `GET /audit-log`: 2 rows (`PROPOSED` by `ai-agent-worker`, `APPROVED` by `firman`). Failed attempts are not recorded.
+- The commit is "feat: AI remediation proposals with human approval and audit log". Its hash and the git status are in the final answer of this task.
+
 ## Commit: AI usage accounting (smoke test, peak prices)
 
 Date: 2026-12-11 · No secret value appears in this report. `infra/.env` was not changed.
