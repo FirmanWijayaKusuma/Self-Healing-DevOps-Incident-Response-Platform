@@ -23,6 +23,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Annotated, Any, Literal
@@ -30,6 +33,17 @@ from typing import Annotated, Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
+from agent_worker.ai_usage import (
+    NO_USAGE,
+    AiUsageRecord,
+    BestEffortUsageRecorder,
+    NullUsageRecorder,
+    Pricing,
+    TokenUsage,
+    UsageOutcome,
+    UsageRecorder,
+    parse_usage,
+)
 from agent_worker.models import IncidentCreatedEvent
 from agent_worker.processor import (
     InvalidProcessorOutputError,
@@ -178,6 +192,20 @@ def _reject_prompt_leak(ai: AiInvestigation) -> None:
             raise InvalidProcessorOutputError("model output repeats the system instructions or delimiters")
 
 
+@dataclass(frozen=True)
+class Completion:
+    content: str
+    usage: TokenUsage
+    http_status: int
+
+
+def _invalid(message: str, usage: TokenUsage, http_status: int) -> InvalidProcessorOutputError:
+    exc = InvalidProcessorOutputError(message)
+    exc.usage = usage  # type: ignore[attr-defined]  # read by the processor for usage accounting
+    exc.http_status = http_status  # type: ignore[attr-defined]
+    return exc
+
+
 class LiteLlmClient:
     """Minimal client for the LiteLLM gateway's OpenAI-compatible chat completions endpoint."""
 
@@ -193,32 +221,44 @@ class LiteLlmClient:
     def chat_completion(self, body: dict[str, Any]) -> str:
         """Returns the assistant message content. Raises ProcessorUnavailableError or
         InvalidProcessorOutputError."""
+        return self.complete(body).content
+
+    def complete(self, body: dict[str, Any]) -> Completion:
+        """The assistant message content plus the token usage the gateway reported.
+
+        Raises ProcessorUnavailableError (with `http_status` / `timed_out`) or InvalidProcessorOutputError
+        (with `usage` and `http_status` attributes: the gateway answered and the tokens were spent)."""
         try:
             response = self._http.post("/v1/chat/completions", json=body)
         except httpx.TimeoutException as exc:
-            raise ProcessorUnavailableError(f"LiteLLM gateway timed out: {type(exc).__name__}") from None
+            raise ProcessorUnavailableError(f"LiteLLM gateway timed out: {type(exc).__name__}",
+                                            timed_out=True) from None
         except httpx.HTTPError as exc:  # connection refused, DNS, protocol errors
             raise ProcessorUnavailableError(f"LiteLLM gateway unreachable: {type(exc).__name__}") from None
 
-        if response.status_code == 429:
+        status = response.status_code
+        if status == 429:
             raise ProcessorUnavailableError(f"rate limited (HTTP 429): {_error_message(response)}",
-                                            retry_after_s=retry_hint(response))
-        if response.status_code != 200:
+                                            retry_after_s=retry_hint(response), http_status=status)
+        if status != 200:
             raise ProcessorUnavailableError(
-                f"LiteLLM gateway error (HTTP {response.status_code}): {_error_message(response)}",
-                retry_after_s=retry_hint(response))
+                f"LiteLLM gateway error (HTTP {status}): {_error_message(response)}",
+                retry_after_s=retry_hint(response), http_status=status)
         try:
-            choice = response.json()["choices"][0]
+            body_json = response.json()
+            choice = body_json["choices"][0]
             content = choice["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError):
-            raise ProcessorUnavailableError("LiteLLM gateway returned an unexpected response body") from None
+            raise ProcessorUnavailableError("LiteLLM gateway returned an unexpected response body",
+                                            http_status=status) from None
 
+        usage = parse_usage(body_json)
         finish_reason = choice.get("finish_reason")
         if finish_reason not in (None, "stop"):
-            raise InvalidProcessorOutputError(f"model output incomplete (finish_reason={finish_reason!s:.40})")
+            raise _invalid(f"model output incomplete (finish_reason={finish_reason!s:.40})", usage, status)
         if not isinstance(content, str) or not content.strip():
-            raise InvalidProcessorOutputError("model returned no content")
-        return content
+            raise _invalid("model returned no content", usage, status)
+        return Completion(content=content, usage=usage, http_status=status)
 
     def close(self) -> None:
         self._http.close()
@@ -267,11 +307,22 @@ class LiteLlmInvestigationProcessor:
     """PROCESSOR_MODE=ai: asks the configured provider's model (via LiteLLM) for a structured investigation.
     Provider-neutral: same prompt, sanitizer, schema and failure classes for Gemini and DeepSeek."""
 
-    def __init__(self, client: LiteLlmClient, provider: str, model_id: str) -> None:
+    def __init__(self, client: LiteLlmClient, provider: str, model_id: str, *,
+                 usage_recorder: UsageRecorder | None = None, pricing: Pricing | None = None,
+                 timer: Callable[[], float] = time.perf_counter) -> None:
         self._client = client
         self.provider = provider
+        self.model_id = model_id
         self.model = f"{provider}/{model_id}"  # LiteLLM provider/model format, e.g. deepseek/deepseek-flash
         self.name = f"litellm:{self.model}"  # stored as processor_version
+        # One ai_usage row per request sent; best effort (see agent_worker.ai_usage).
+        # Any recorder is wrapped, so a failing usage write can never reach the consumer.
+        if usage_recorder is None or isinstance(usage_recorder, (NullUsageRecorder, BestEffortUsageRecorder)):
+            self._usage: UsageRecorder = usage_recorder or NullUsageRecorder()
+        else:
+            self._usage = BestEffortUsageRecorder(usage_recorder)
+        self._pricing = pricing or Pricing()
+        self._timer = timer
 
     def request_body(self, event: IncidentCreatedEvent) -> dict[str, Any]:
         """The exact body sent to LiteLLM. Only the sanitized, delimited context leaves the worker."""
@@ -287,8 +338,24 @@ class LiteLlmInvestigationProcessor:
         }
 
     def process(self, event: IncidentCreatedEvent) -> InvestigationResult:
-        content = self._client.chat_completion(self.request_body(event))
-        ai = parse_ai_investigation(content)
+        body = self.request_body(event)
+        started = self._timer()
+        try:
+            completion = self._client.complete(body)
+        except ProcessorUnavailableError as exc:
+            outcome = UsageOutcome.TIMEOUT if exc.timed_out else UsageOutcome.HTTP_ERROR
+            self._record(event, outcome, exc.http_status, NO_USAGE, started)
+            raise
+        except InvalidProcessorOutputError as exc:
+            self._record(event, UsageOutcome.INVALID_OUTPUT, getattr(exc, "http_status", None),
+                         getattr(exc, "usage", NO_USAGE), started)
+            raise
+        try:
+            ai = parse_ai_investigation(completion.content)
+        except InvalidProcessorOutputError:
+            self._record(event, UsageOutcome.INVALID_OUTPUT, completion.http_status, completion.usage, started)
+            raise
+        self._record(event, UsageOutcome.SUCCESS, completion.http_status, completion.usage, started)
         payload = event.payload
         # The answer is redacted as well: a model may echo or invent credential-like strings.
         return InvestigationResult(
@@ -306,19 +373,28 @@ class LiteLlmInvestigationProcessor:
             ai_generated=True,
         )
 
+    def _record(self, event: IncidentCreatedEvent, outcome: UsageOutcome, http_status: int | None,
+                usage: TokenUsage, started: float) -> None:
+        """Latency = request start until the answer is received and (for SUCCESS / INVALID_OUTPUT after
+        parsing) validated. Never raises when the recorder is best effort (the worker's always is)."""
+        self._usage.record(AiUsageRecord.of(
+            event_id=event.envelope.event_id, incident_id=event.payload.incident_id, provider=self.provider,
+            model=self.model_id, outcome=outcome, http_status=http_status, usage=usage,
+            latency_s=self._timer() - started, pricing=self._pricing))
+
 
 class GeminiInvestigationProcessor(LiteLlmInvestigationProcessor):
     """AI_PROVIDER=gemini: model gemini/<GEMINI_MODEL>."""
 
-    def __init__(self, client: LiteLlmClient, model_id: str) -> None:
-        super().__init__(client, "gemini", model_id)
+    def __init__(self, client: LiteLlmClient, model_id: str, **options: Any) -> None:
+        super().__init__(client, "gemini", model_id, **options)
 
 
 class DeepSeekInvestigationProcessor(LiteLlmInvestigationProcessor):
     """AI_PROVIDER=deepseek: model deepseek/<DEEPSEEK_MODEL>."""
 
-    def __init__(self, client: LiteLlmClient, model_id: str) -> None:
-        super().__init__(client, "deepseek", model_id)
+    def __init__(self, client: LiteLlmClient, model_id: str, **options: Any) -> None:
+        super().__init__(client, "deepseek", model_id, **options)
 
 
 PROVIDER_PROCESSORS: dict[str, type[LiteLlmInvestigationProcessor]] = {

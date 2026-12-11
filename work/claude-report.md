@@ -1,5 +1,94 @@
 # Claude Code Report
 
+## Commit: AI usage accounting (smoke test, peak prices)
+
+Date: 2026-12-11 · No secret value appears in this report. `infra/.env` was not changed.
+
+- **Smoke test with real DeepSeek** (run by the user after deployment):
+  - 1 request, outcome `SUCCESS`, 861 tokens, latency 4016 ms.
+  - Estimated cost $0.000487, checked by hand against the peak prices.
+  - The `ai_usage` row, the cost estimate and `GET /api/v1/ai-usage/summary` work end to end against the live gateway.
+- **Reviewer change:** `infra/.env.example` now ships the deepseek-flash **peak** prices: `AI_PRICE_INPUT_PER_MTOK_USD=0.3`, `AI_PRICE_CACHED_INPUT_PER_MTOK_USD=0.006`, `AI_PRICE_OUTPUT_PER_MTOK_USD=1.2`.
+  - These are not secrets.
+  - A comment was added: they are peak prices, so the estimate is an upper bound; off-peak prices are 0.15 / 0.003 / 0.6.
+  - README, worker README and architecture now say so. The code still has no price defaults.
+  - `test_env_example_lists_valid_peak_prices` replaces the old "empty" check: the values must parse to these prices, and `Settings.from_env({})` must still have no prices.
+- Validation results, the commit hash and the git status are listed in the final answer of this task. The commit is "feat: AI usage accounting with token, latency and cost summary".
+
+## AI usage accounting: tokens, latency and cost
+
+Date: 2026-12-11 · Status: **Implemented and validated. Docker Desktop was running and all suites are green with 0 skipped tests. Not committed, not pushed (review pending).** Before starting, the previously modified report was committed on its own as `7283b61 docs: update claude report`; that commit is not pushed. `infra/.env` and `graphify-out/` were not touched. No secret value appears in this report.
+
+### 1. Change
+
+- **Flyway V4** (`V4__create_ai_usage.sql`) creates table `ai_usage`.
+  - Columns: UUID PK, `event_id`, `incident_id` (FK to `incidents`), provider, model, outcome, http_status, token columns including `cached_prompt_tokens`, `latency_ms`, `estimated_cost_usd NUMERIC(12,6)`, `created_at`.
+  - CHECK constraints: outcome is one of four values, HTTP status is 100–599, tokens, latency and cost are ≥ 0.
+  - Indexes on `created_at` and `incident_id`.
+  - V1–V3 and `investigations` are unchanged.
+- **Worker: new module `ai_usage.py`.**
+  - `parse_usage` reads the response's `usage`; missing or malformed values become NULL. Cached prompt tokens come from DeepSeek's `prompt_cache_hit_tokens`, else from `prompt_tokens_details.cached_tokens`.
+  - `Pricing.estimate` computes the cost. It is NULL without input and output prices or without token counts. Without a cached price, cache hits are priced as normal input, which gives an upper bound.
+  - `PostgresUsageRepository` writes the rows.
+  - `BestEffortUsageRecorder` never raises. It logs at most one WARNING per 5 minutes, with the error class and the first line only.
+- **Worker: `ai_processor.py`.**
+  - `LiteLlmClient.complete()` returns the content, the usage and the HTTP status. Its errors carry `http_status` and `timed_out`, plus the usage for invalid output.
+  - `LiteLlmInvestigationProcessor` measures latency and records exactly one row per request: `SUCCESS`, `INVALID_OUTPUT`, `HTTP_ERROR` (including 402, 429, 503, connection errors and malformed bodies) or `TIMEOUT`.
+  - Any recorder it is given is wrapped as best effort.
+  - Nothing is recorded during a cooldown, for the placeholder, or for a fallback answer.
+- **Configuration**
+  - `AI_PRICE_INPUT_PER_MTOK_USD`, `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` and `AI_PRICE_OUTPUT_PER_MTOK_USD` were added to `config.py` (validated at startup), Compose (worker only) and `.env.example`. The code has no price defaults. After review, `.env.example` ships the deepseek-flash **peak** prices 0.3 / 0.006 / 1.2 (an upper bound; off-peak 0.15 / 0.003 / 0.6), with a comment pointing to the pricing page. Prices are not secrets.
+  - `main.py` wires `BestEffortUsageRecorder(PostgresUsageRepository(pool))` and logs whether the cost estimate is on.
+- **core-api: package `aiusage`** (read-only, plain SQL)
+  - New endpoint `GET /api/v1/ai-usage/summary?from=&to=`. The window is `[from, to)`, as ISO-8601 timestamps with offset. The default is the last 24 hours and the maximum 31 days. Invalid input answers 400 `Invalid time range`.
+  - The response holds totals, all four outcome counts, tokens, average and p95 latency, the estimated cost with the number of requests it covers, and the same figures per provider/model.
+  - The incident and investigation endpoints are unchanged.
+- **CI:** `--expect AiUsageIntegrationTest=7` (Java) and `--expect tests.test_ai_usage_persistence=11` (Python).
+- **Docs:** `README.md`, `apps/ai-agent-worker/README.md`, `docs/architecture.md` (V4 schema and the "AI usage accounting" section).
+
+### 2. Tests
+
+No real DeepSeek or Gemini request is made: the gateway is mocked, and real HTTP is blocked in all tests.
+
+- **`tests/test_ai_usage.py`** (48 tests)
+  - Usage parsing: the DeepSeek and OpenAI cache fields, a missing `usage`, malformed values.
+  - Cost: cached prices, the fallback to the input price, NULL cases, rounding, price validation.
+  - One row per outcome: success; no usage (NULL tokens and cost); invalid output (4 kinds); 402, 429, 503, timeout, connection error and malformed body.
+  - No rows during a cooldown, for the placeholder, or for a fallback answer.
+  - A recorder that always fails changes nothing: the success is still acknowledged, invalid output still counts exactly one attempt and is dead-lettered at the limit, and a 503 is still deferred with 0 attempts.
+  - Warnings are rate limited and contain the first line only.
+  - Logs and rows contain no key, prompt, answer or payload.
+  - `.env.example` lists the price variables. After review, the test checks that they parse to the peak prices and that the code still has no price defaults.
+- **`tests/test_ai_usage_persistence.py`** (11 tests, Testcontainers, V1..V4)
+  - The INSERT matches the V4 schema, with NULLs for unknown values.
+  - CHECK constraints, the FK and the indexes.
+  - End to end: a 429 then a success gives an `HTTP_ERROR` row and a `SUCCESS` row plus a `COMPLETED` investigation.
+  - With only V1..V3 applied, the worker still completes the investigation and logs an `UndefinedTable` warning.
+- **`AiUsageControllerTest`** (11 tests, `@WebMvcTest`, fixed clock): the 24-hour default, explicit windows and offsets, `from` only; invalid format, inverted or empty window and more than 31 days return 400; exactly 31 days is accepted.
+- **`AiUsageIntegrationTest`** (7 tests, Testcontainers)
+  - An empty window returns zeros and NULLs.
+  - Totals, outcomes, tokens, average and p95 latency (`percentile_cont`), cost and per-model figures are correct.
+  - The half-open window filter works.
+  - 400 for an invalid range.
+  - CHECK and FK violations are rejected.
+  - The investigation endpoint is unchanged.
+
+### 3. Validation
+
+| Command | Result |
+|---|---|
+| `docker compose -f infra/docker-compose.yml config -q` | OK |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| `mvn -B test` | BUILD SUCCESS, **57 tests, 0 failures, 0 errors, 0 skipped** (was 39) |
+| `.venv/Scripts/python -m pytest` | **426 passed, 0 skipped** (was 367) |
+| `check_test_reports.py` (all CI expectations) | Java: `AiUsageIntegrationTest` 7, `InvestigationIntegrationTest` 9, and the others; Python: `test_ai_usage_persistence` 11, `test_deepseek_provider` 29, `test_ai_cooldown` 63, `test_ai_eval` 34, `test_backfill` 13, `test_persistence` 11 |
+
+### 4. Notes and open points
+
+- **Deployment order:** V4 is applied when core-api starts. Rebuild both services (`up -d --build core-api ai-agent-worker`). Compose starts the worker after core-api is healthy, so V4 exists first. If the worker ever runs without V4, investigations continue and only a rate-limited warning is logged.
+- **Prices:** `.env.example` now carries the peak prices. Each environment sets its own values in `infra/.env`; without them `estimated_cost_usd` stays NULL.
+- **Not verified live:** whether LiteLLM v1.112.3 passes DeepSeek's `prompt_cache_hit_tokens` through, or only `prompt_tokens_details.cached_tokens`. Both forms are read. A real request after deployment will show which one arrives.
+
 ## Commit: AI cooldown + DeepSeek provider
 
 Date: 2026-12-11 · Status: **Committed and pushed to `origin main`.** No secret value appears in this report. `infra/.env` was not changed and was not staged.

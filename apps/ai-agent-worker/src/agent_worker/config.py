@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 
 from psycopg.conninfo import make_conninfo
 
+from agent_worker.ai_usage import Pricing
+
 # "gemini" is the legacy spelling of "ai" (kept so existing configurations keep working).
 PROCESSOR_MODES = ("placeholder", "ai", "gemini")
 # Providers routed by the LiteLLM gateway (infra/litellm/config.yaml); each key stays in the gateway.
@@ -69,6 +71,11 @@ class Settings:
     ai_retry_base_delay_s: float = 30.0
     ai_retry_max_delay_s: float = 1800.0
     ai_retry_jitter_s: float = 5.0
+    # Prices for the ai_usage cost estimate, USD per million tokens, copied from the provider's pricing page.
+    # Empty = unknown: estimated_cost_usd stays NULL. Empty cached price = cached tokens at the input price.
+    ai_price_input_per_mtok_usd: str = ""
+    ai_price_cached_input_per_mtok_usd: str = ""
+    ai_price_output_per_mtok_usd: str = ""
     # True when PROCESSOR_MODE was given as the legacy "gemini" (normalized to "ai"); not a constructor arg.
     legacy_processor_mode: bool = field(default=False, init=False, compare=False)
 
@@ -100,10 +107,16 @@ class Settings:
         if not 0 <= self.ai_retry_jitter_s <= self.ai_retry_base_delay_s:
             raise ValueError("AI_RETRY_JITTER_S must be between 0 and AI_RETRY_BASE_DELAY_S, "
                              f"got {self.ai_retry_jitter_s}")
+        self.pricing  # validates the AI_PRICE_* values (raises ValueError)
         if self.ai_provider not in AI_PROVIDERS:
             raise ValueError(f"ai_provider must be one of {AI_PROVIDERS}, got '{self.ai_provider}'")
         if self.ai_enabled:
             self._validate_ai()
+
+    @property
+    def pricing(self) -> Pricing:
+        return Pricing.from_strings(self.ai_price_input_per_mtok_usd, self.ai_price_cached_input_per_mtok_usd,
+                                    self.ai_price_output_per_mtok_usd)
 
     @property
     def ai_enabled(self) -> bool:
@@ -195,4 +208,7 @@ class Settings:
             ai_retry_base_delay_s=float(get("AI_RETRY_BASE_DELAY_S", "30")),
             ai_retry_max_delay_s=float(get("AI_RETRY_MAX_DELAY_S", "1800")),
             ai_retry_jitter_s=float(get("AI_RETRY_JITTER_S", "5")),
+            ai_price_input_per_mtok_usd=get("AI_PRICE_INPUT_PER_MTOK_USD", ""),
+            ai_price_cached_input_per_mtok_usd=get("AI_PRICE_CACHED_INPUT_PER_MTOK_USD", ""),
+            ai_price_output_per_mtok_usd=get("AI_PRICE_OUTPUT_PER_MTOK_USD", ""),
         )

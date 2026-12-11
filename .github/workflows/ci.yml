@@ -92,6 +92,7 @@ jobs:
           --expect OutboxIntegrationTest=2
           --expect OutboxFailureIntegrationTest=2
           --expect InvestigationIntegrationTest=9
+          --expect AiUsageIntegrationTest=7
           --expect HealthIntegrationTest=3
           --expect HealthWithoutRedisIntegrationTest=3
           target/surefire-reports/TEST-*.xml
@@ -152,6 +153,7 @@ jobs:
           --expect tests.test_ai_eval=34
           --expect tests.test_ai_cooldown=63
           --expect tests.test_deepseek_provider=29
+          --expect tests.test_ai_usage_persistence=11
           test-results/junit.xml
 
       - name: Upload test report

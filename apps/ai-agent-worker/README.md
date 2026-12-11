@@ -101,6 +101,25 @@ model after the cooldown resets it. Example (defaults, 503 outage): ~30 s, 60 s,
 960 s, then 1800 s per probe; entries are retried at the first reclaim (`CLAIM_MIN_IDLE_MS`) after the
 cooldown ends. To end a cooldown early (e.g. after fixing a key): `redis-cli DEL agent-worker:ai-cooldown`.
 
+**Usage accounting** (`agent_worker/ai_usage.py`). One `ai_usage` row (Flyway V4) per request sent to
+LiteLLM, written by `BestEffortUsageRecorder(PostgresUsageRepository(pool))`:
+
+| Outcome | When | `http_status` | Tokens |
+|---------|------|---------------|--------|
+| `SUCCESS` | 200 and the answer passed validation | 200 | from `usage` |
+| `INVALID_OUTPUT` | 200 but not JSON / schema violation / truncated / empty / prompt echo | 200 | from `usage` (tokens were spent) |
+| `HTTP_ERROR` | any non-200 (402, 429, 503, …), connection error, 200 with a non-completion body | status or NULL | NULL |
+| `TIMEOUT` | no answer within `AI_REQUEST_TIMEOUT_S` | NULL | NULL |
+
+Tokens come from `usage.prompt_tokens`, `completion_tokens`, `total_tokens`; cached prompt tokens from
+DeepSeek's `prompt_cache_hit_tokens`, else `prompt_tokens_details.cached_tokens`. Missing or malformed
+counts are stored as NULL, never an error. Latency runs from the request start until the answer has
+been received and validated. Cost: `((prompt − cached) × INPUT + cached × CACHED_INPUT + completion ×
+OUTPUT) / 1e6`, rounded to 6 decimals; NULL without input and output prices or without token counts; an
+empty cached price prices cache hits as normal input. No row during a cooldown or for the placeholder.
+A failed write (database down, V4 missing, constraint) logs one WARNING per 5 minutes (error class and
+first line only) and changes nothing else.
+
 **Secrets.** The worker never sees `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`; only the LiteLLM container
 does (`infra/litellm/config.yaml` routes `gemini/*` and `deepseek/*` with `os.environ/...` keys). The worker uses
 `LITELLM_MASTER_KEY` (kept out of `Settings`' repr). The prompt and model answers are not logged by the
@@ -202,6 +221,12 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `AI_RETRY_BASE_DELAY_S` | `30` (AI cooldown after the first transient failure) |
 | `AI_RETRY_MAX_DELAY_S` | `1800` (cap of the doubling cooldown and of `Retry-After` / `retryDelay` hints) |
 | `AI_RETRY_JITTER_S` | `5` (0 … base; subtracted from the backoff, added to a hint) |
+| `AI_PRICE_INPUT_PER_MTOK_USD` | empty (USD per million input tokens, from the provider's pricing page; empty = no cost estimate) |
+| `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` | empty (cache-hit input tokens; empty = priced as normal input) |
+| `AI_PRICE_OUTPUT_PER_MTOK_USD` | empty (USD per million output tokens; empty = no cost estimate) |
+
+The code defaults for the three prices are empty; `infra/.env.example` ships the deepseek-flash **peak**
+prices 0.3 / 0.006 / 1.2 (an upper bound; off-peak 0.15 / 0.003 / 0.6).
 
 Invalid AI settings (unknown mode, missing model or key, timeout ≥ lock TTL) stop the worker at startup.
 

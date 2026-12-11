@@ -140,6 +140,36 @@ Inspect dead-lettered events:
 docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.created.dead-letter - +
 ```
 
+### AI usage, tokens and cost
+
+Every request the worker sends to LiteLLM, successful or not, is stored as one row in `ai_usage`
+(Flyway V4). A row holds provider, model, outcome (`SUCCESS`, `INVALID_OUTPUT`, `HTTP_ERROR`, `TIMEOUT`),
+HTTP status, prompt / cached / completion / total tokens from the gateway's `usage` object (NULL when it
+sends none), latency, and an estimated cost. No row is written during an AI cooldown (no request is sent)
+or by the placeholder. The row holds no prompt, answer, payload or key. Writing it is best effort: a
+failure (for example V4 not applied yet) only logs a rate-limited WARNING and never changes the
+investigation, the acknowledgement or the retry count.
+
+Prices are not hard-coded in the code. Set them in `infra/.env` from the provider's pricing page (USD
+per million tokens); left empty, `estimated_cost_usd` stays NULL. `infra/.env.example` ships the
+deepseek-flash **peak** prices (input 0.3, cached input 0.006, output 1.2), so the estimate is an upper
+bound; off-peak prices are 0.15 / 0.003 / 0.6. Prices are not secrets, but check the pricing page before
+relying on them:
+
+| Variable | Meaning |
+|----------|---------|
+| `AI_PRICE_INPUT_PER_MTOK_USD` | Input (prompt) tokens, cache miss |
+| `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` | Input tokens served from the provider's cache (empty: priced as normal input) |
+| `AI_PRICE_OUTPUT_PER_MTOK_USD` | Output (completion) tokens |
+
+```sh
+curl 'localhost:8080/api/v1/ai-usage/summary'                                   # last 24 hours
+curl 'localhost:8080/api/v1/ai-usage/summary?from=2026-12-01T00:00:00Z&to=2026-12-08T00:00:00Z'
+```
+
+The summary returns total requests, requests per outcome, token sums, average and p95 latency, the total
+estimated cost (and how many requests it covers), and the same figures per provider/model.
+
 ### Health semantics
 
 | Probe | Checks | Redis down | PostgreSQL down |
@@ -162,6 +192,7 @@ back. The worker cannot do anything without either dependency, so both are manda
 | POST   | `/api/v1/incidents`        | 201 + `Location`; 400 problem+json on invalid input   |
 | GET    | `/api/v1/incidents/{id}`   | 200, or 404 problem+json when missing                 |
 | GET    | `/api/v1/incidents/{id}/investigation` | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
+| GET    | `/api/v1/ai-usage/summary?from=&to=` | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
 
 ```sh
 curl -X POST localhost:8080/api/v1/incidents -H 'Content-Type: application/json' -d '{
@@ -316,16 +347,20 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai config 
 
 What the suites cover:
 
-- **Java (39 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
+- **Java (57 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
-  `InvestigationIntegrationTest` (V3 schema and read endpoint), `HealthIntegrationTest`, and
+  `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
+  the usage summary), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (364 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (426 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
   (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
   injection, fake credentials, PII, long log, oversized payload, invalid/empty/leaking model answers);
+  `tests/test_ai_usage.py` (48 tests) covers usage parsing, latency, cost estimates and best-effort
+  recording; `tests/test_ai_usage_persistence.py` (11 tests) writes `ai_usage` rows to a Testcontainers
+  PostgreSQL with V1..V4 applied (and checks the worker without V4);
   `tests/test_deepseek_provider.py` (29 tests) covers DeepSeek as the provider (model
   `deepseek/deepseek-flash`, `processor_version`, sanitizer, schema, retry limit, dead-letter,
   cooldown, fallback, and that the provider key reaches only the gateway);
@@ -358,7 +393,8 @@ passing green with skipped integration tests. When adding integration tests, rai
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
 no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
 `LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
-throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63` and `tests.test_deepseek_provider=29`. The
+throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29` and `tests.test_ai_usage_persistence=11`,
+and the Java check `AiUsageIntegrationTest=7`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.
 

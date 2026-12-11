@@ -102,6 +102,10 @@ services:
       AI_RETRY_BASE_DELAY_S: ${AI_RETRY_BASE_DELAY_S:-30}         # AI cooldown after a 429/503/timeout; doubles per failure
       AI_RETRY_MAX_DELAY_S: ${AI_RETRY_MAX_DELAY_S:-1800}         # cap (also for Retry-After / retryDelay hints)
       AI_RETRY_JITTER_S: ${AI_RETRY_JITTER_S:-5}
+      # ai_usage cost estimate, USD per million tokens (empty = estimated_cost_usd stays NULL)
+      AI_PRICE_INPUT_PER_MTOK_USD: ${AI_PRICE_INPUT_PER_MTOK_USD:-}
+      AI_PRICE_CACHED_INPUT_PER_MTOK_USD: ${AI_PRICE_CACHED_INPUT_PER_MTOK_USD:-}
+      AI_PRICE_OUTPUT_PER_MTOK_USD: ${AI_PRICE_OUTPUT_PER_MTOK_USD:-}
     depends_on:
       redis:
         condition: service_healthy

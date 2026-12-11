@@ -13,6 +13,7 @@ import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
+from agent_worker.ai_usage import BestEffortUsageRecorder, PostgresUsageRepository, UsageRecorder
 from agent_worker.config import Settings
 from agent_worker.persistence import PostgresInvestigationRepository, build_pool
 from agent_worker.processor import InvestigationProcessor, PlaceholderInvestigationProcessor
@@ -50,13 +51,15 @@ def build_client(settings: Settings) -> redis.Redis:
 
 
 def build_processor(settings: Settings, redis_client: redis.Redis | None = None,
+                    usage_recorder: UsageRecorder | None = None,
                     ) -> tuple[InvestigationProcessor, Callable[[], None]]:
     """The processor selected by PROCESSOR_MODE, plus a function that releases its resources.
 
     ai mode (or legacy "gemini"): FallbackProcessor (if AI_FALLBACK=placeholder) -> CooldownGate (if a Redis
     client is given; always in the worker) -> the AI_PROVIDER's processor (Gemini or DeepSeek through
     LiteLLM). The gate sits inside the fallback, so during a cooldown the fallback answers at once without a
-    request to LiteLLM."""
+    request to LiteLLM. `usage_recorder` receives one ai_usage row per request actually sent (none during a
+    cooldown, none for the placeholder); the worker passes a best-effort PostgreSQL recorder."""
     if settings.processor_mode == "placeholder":
         return PlaceholderInvestigationProcessor(), lambda: None
 
@@ -64,7 +67,8 @@ def build_processor(settings: Settings, redis_client: redis.Redis | None = None,
     from agent_worker.ai_processor import PROVIDER_PROCESSORS, FallbackProcessor, LiteLlmClient
 
     client = LiteLlmClient(settings.litellm_base_url, settings.litellm_master_key, settings.ai_request_timeout_s)
-    processor: InvestigationProcessor = PROVIDER_PROCESSORS[settings.ai_provider](client, settings.ai_model_id)
+    processor: InvestigationProcessor = PROVIDER_PROCESSORS[settings.ai_provider](
+        client, settings.ai_model_id, usage_recorder=usage_recorder, pricing=settings.pricing)
     if redis_client is not None:
         policy = BackoffPolicy(settings.ai_retry_base_delay_s, settings.ai_retry_max_delay_s,
                                settings.ai_retry_jitter_s)
@@ -83,6 +87,10 @@ def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
         log.info("PROCESSOR_MODE=gemini is a legacy alias of 'ai' (provider from AI_PROVIDER); "
                  "set PROCESSOR_MODE=ai")
     if settings.ai_enabled:
+        pricing = settings.pricing
+        log.info("ai usage: recorded in ai_usage; cost estimate %s", "on" if (
+            pricing.input_per_mtok is not None and pricing.output_per_mtok is not None) else
+            "off (AI_PRICE_INPUT_PER_MTOK_USD / AI_PRICE_OUTPUT_PER_MTOK_USD not set)")
         log.info("ai retry: base=%gs max=%gs jitter=%gs", settings.ai_retry_base_delay_s,
                  settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
 
@@ -98,9 +106,10 @@ def main() -> int:
     install_signal_handlers(stop)
 
     client = build_client(settings)
-    processor, close_processor = build_processor(settings, client)
-    log_startup(settings, processor)
     pool = build_pool(settings)
+    usage = BestEffortUsageRecorder(PostgresUsageRepository(pool))
+    processor, close_processor = build_processor(settings, client, usage)
+    log_startup(settings, processor)
     consumer = StreamConsumer(client, settings, processor, PostgresInvestigationRepository(pool))
     try:
         consumer.run(stop)

@@ -50,11 +50,16 @@ class ProcessorUnavailableError(RuntimeError):
     count towards MAX_DELIVERY_ATTEMPTS, like a Redis or PostgreSQL outage.
 
     `retry_after_s`: how long the dependency asked us to wait (HTTP Retry-After, Gemini retryDelay), if it
-    said so; used as the minimum of the AI cooldown (see agent_worker.ai_cooldown)."""
+    said so; used as the minimum of the AI cooldown (see agent_worker.ai_cooldown).
+    `http_status`: the gateway's HTTP status, None without an HTTP answer. `timed_out`: no answer in time.
+    Both are only used for usage accounting (agent_worker.ai_usage)."""
 
-    def __init__(self, message: str, retry_after_s: float | None = None) -> None:
+    def __init__(self, message: str, retry_after_s: float | None = None, *, http_status: int | None = None,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.retry_after_s = retry_after_s
+        self.http_status = http_status
+        self.timed_out = timed_out
 
 
 class AiCooldownActiveError(ProcessorUnavailableError):
