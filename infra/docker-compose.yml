@@ -72,7 +72,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
-  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V6).
+  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V7).
   # One process, two consumers: incident.created -> investigations, remediation.approved -> simulated execution.
   ai-agent-worker:
     profiles: ["worker"]

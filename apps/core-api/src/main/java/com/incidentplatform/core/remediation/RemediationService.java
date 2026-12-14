@@ -59,18 +59,18 @@ public class RemediationService {
         return proposals.auditLogForIncident(incidentId);
     }
 
+    /** {@code actor} is the username of the API token's owner; it becomes decided_by and the audit actor. */
     @Transactional(noRollbackFor = ProposalConflictException.class)
-    public RemediationProposal approve(UUID id, DecisionRequest request) {
-        return decide(id, ProposalStatus.APPROVED, request);
+    public RemediationProposal approve(UUID id, DecisionRequest request, String actor) {
+        return decide(id, ProposalStatus.APPROVED, request, actor);
     }
 
     @Transactional(noRollbackFor = ProposalConflictException.class)
-    public RemediationProposal reject(UUID id, DecisionRequest request) {
-        return decide(id, ProposalStatus.REJECTED, request);
+    public RemediationProposal reject(UUID id, DecisionRequest request, String actor) {
+        return decide(id, ProposalStatus.REJECTED, request, actor);
     }
 
-    private RemediationProposal decide(UUID id, ProposalStatus decision, DecisionRequest request) {
-        String actor = request.trimmedActor();
+    private RemediationProposal decide(UUID id, ProposalStatus decision, DecisionRequest request, String actor) {
         String reason = request.trimmedReason();
         RemediationProposal proposal = proposals.findById(id)
                 .orElseThrow(() -> new RemediationProposalNotFoundException(id));

@@ -8,6 +8,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.incidentplatform.core.TestcontainersConfiguration;
+import com.incidentplatform.core.security.ApiRole;
+import com.incidentplatform.core.security.TestApiTokens;
 import com.jayway.jsonpath.JsonPath;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -29,6 +31,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -57,6 +60,9 @@ class RemediationIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private TestApiTokens tokens;
 
     @Autowired
     private JdbcTemplate jdbc;
@@ -98,8 +104,10 @@ class RemediationIntegrationTest {
         return proposal("RESTART_SERVICE", "{\"targetService\":\"checkout\"}", "MEDIUM");
     }
 
-    private ResultActions decide(UUID id, String decision, String body) throws Exception {
+    /** Approve or reject as {@code user}, an APPROVER: the actor comes from the API token, not the body. */
+    private ResultActions decide(UUID id, String decision, String user, String body) throws Exception {
         return mockMvc.perform(post("/api/v1/remediations/{id}/" + decision, id)
+                .header(HttpHeaders.AUTHORIZATION, tokens.bearer(user, ApiRole.APPROVER))
                 .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
@@ -140,7 +148,7 @@ class RemediationIntegrationTest {
         UUID unknown = UUID.randomUUID();
         mockMvc.perform(get("/api/v1/incidents/{id}/remediations", unknown)).andExpect(status().isNotFound());
         mockMvc.perform(get("/api/v1/incidents/{id}/audit-log", unknown)).andExpect(status().isNotFound());
-        decide(unknown, "approve", "{\"actor\":\"alice\"}")
+        decide(unknown, "approve", "alice", "{}")
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.title").value("Remediation proposal not found"));
     }
@@ -149,7 +157,7 @@ class RemediationIntegrationTest {
     void approveRecordsTheDecisionAndOneAuditRow() throws Exception {
         UUID id = restart();
 
-        decide(id, "approve", "{\"actor\":\"  alice  \"}")
+        decide(id, "approve", "alice", "{}")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("APPROVED"))
                 .andExpect(jsonPath("$.decidedBy").value("alice"))
@@ -179,7 +187,7 @@ class RemediationIntegrationTest {
     void rejectRecordsTheDecisionReasonAndOneAuditRow() throws Exception {
         UUID id = restart();
 
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\" Restart would drop in-flight payments. \"}")
+        decide(id, "reject", "bob", "{\"reason\":\" Restart would drop in-flight payments. \"}")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("REJECTED"))
                 .andExpect(jsonPath("$.decidedBy").value("bob"))
@@ -195,10 +203,10 @@ class RemediationIntegrationTest {
     void rejectWithoutReasonIs400AndChangesNothing() throws Exception {
         UUID id = restart();
 
-        decide(id, "reject", "{\"actor\":\"bob\"}")
+        decide(id, "reject", "bob", "{}")
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.title").value("Reason required"));
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"   \"}").andExpect(status().isBadRequest());
+        decide(id, "reject", "bob", "{\"reason\":\"   \"}").andExpect(status().isBadRequest());
 
         assertThat(storedStatus(id)).isEqualTo("PROPOSED");
         assertThat(auditRows(id)).isEmpty();
@@ -208,14 +216,14 @@ class RemediationIntegrationTest {
     void highRiskApprovalNeedsAReason() throws Exception {
         UUID id = proposal("ROLLBACK_DEPLOYMENT", "{\"targetService\":\"checkout\"}", "HIGH");
 
-        decide(id, "approve", "{\"actor\":\"alice\"}")
+        decide(id, "approve", "alice", "{}")
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("A reason is required to approve the HIGH-risk action "
                         + "ROLLBACK_DEPLOYMENT"));
         assertThat(storedStatus(id)).isEqualTo("PROPOSED");
         assertThat(auditRows(id)).isEmpty();
 
-        decide(id, "approve", "{\"actor\":\"alice\",\"reason\":\"Errors started with release 42.\"}")
+        decide(id, "approve", "alice", "{\"reason\":\"Errors started with release 42.\"}")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("APPROVED"))
                 .andExpect(jsonPath("$.decisionReason").value("Errors started with release 42."));
@@ -225,12 +233,12 @@ class RemediationIntegrationTest {
     @Test
     void decidedProposalCannotBeDecidedAgain() throws Exception {
         UUID id = restart();
-        decide(id, "approve", "{\"actor\":\"alice\"}").andExpect(status().isOk());
+        decide(id, "approve", "alice", "{}").andExpect(status().isOk());
 
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"changed my mind\"}")
+        decide(id, "reject", "bob", "{\"reason\":\"changed my mind\"}")
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Remediation proposal already decided"));
-        decide(id, "approve", "{\"actor\":\"bob\"}").andExpect(status().isConflict());
+        decide(id, "approve", "bob", "{}").andExpect(status().isConflict());
 
         assertThat(storedStatus(id)).isEqualTo("APPROVED");
         assertThat(auditRows(id)).extracting(row -> row.get("action")).containsExactly("APPROVED");
@@ -240,7 +248,7 @@ class RemediationIntegrationTest {
     void expiredProposalCannotBeApprovedAndIsMarkedExpired() throws Exception {
         UUID id = proposal("CLEAR_CACHE", "{\"targetService\":\"checkout\"}", "LOW", "-25 hours", "-1 hour");
 
-        decide(id, "approve", "{\"actor\":\"alice\"}")
+        decide(id, "approve", "alice", "{}")
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Remediation proposal expired"));
 
@@ -251,7 +259,7 @@ class RemediationIntegrationTest {
         assertThat((String) audit.get(0).get("details")).contains("\"attemptedBy\": \"alice\"")
                 .contains("\"attemptedDecision\": \"APPROVED\"");
 
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"too late\"}")
+        decide(id, "reject", "bob", "{\"reason\":\"too late\"}")
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Remediation proposal expired"));
         assertThat(auditRows(id)).hasSize(1);
@@ -272,8 +280,8 @@ class RemediationIntegrationTest {
                 select.setObject(1, id);
                 select.executeQuery().close();
             }
-            Future<MvcResult> alice = executor.submit(() -> decide(id, "approve", "{\"actor\":\"alice\"}").andReturn());
-            Future<MvcResult> bob = executor.submit(() -> decide(id, "approve", "{\"actor\":\"bob\"}").andReturn());
+            Future<MvcResult> alice = executor.submit(() -> decide(id, "approve", "alice", "{}").andReturn());
+            Future<MvcResult> bob = executor.submit(() -> decide(id, "approve", "bob", "{}").andReturn());
             awaitUpdatesWaitingForLock(2);
             lock.rollback();
 
@@ -316,7 +324,7 @@ class RemediationIntegrationTest {
     void approvalIsRefusedWhenTheStoredProposalBreaksTheCatalog() throws Exception {
         UUID id = proposal("SCALE_UP", "{\"targetService\":\"payments\",\"replicas\":3}", "MEDIUM");
 
-        decide(id, "approve", "{\"actor\":\"alice\"}")
+        decide(id, "approve", "alice", "{}")
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Remediation proposal not valid"))
                 .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.endsWith(
@@ -324,13 +332,13 @@ class RemediationIntegrationTest {
         assertThat(storedStatus(id)).isEqualTo("PROPOSED");
         assertThat(auditRows(id)).isEmpty();
 
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"wrong service\"}").andExpect(status().isOk());
+        decide(id, "reject", "bob", "{\"reason\":\"wrong service\"}").andExpect(status().isOk());
     }
 
     @Test
     void auditLogIsAppendOnly() throws Exception {
         UUID id = restart();
-        decide(id, "approve", "{\"actor\":\"alice\"}").andExpect(status().isOk());
+        decide(id, "approve", "alice", "{}").andExpect(status().isOk());
 
         assertThatThrownBy(() -> jdbc.update("UPDATE audit_logs SET actor = 'mallory' WHERE entity_id = ?", id))
                 .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("append-only");

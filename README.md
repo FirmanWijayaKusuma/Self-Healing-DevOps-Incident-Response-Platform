@@ -17,7 +17,7 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V6 in src/main/resources/db/migration)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V7 in src/main/resources/db/migration)
 apps/ai-agent-worker/     Python Redis Streams consumers: investigations and simulated remediation execution (see its README)
 infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
                           LiteLLM gateway under profile "ai"
@@ -42,7 +42,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V6, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V7, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -77,6 +77,64 @@ Redis runs with append-only persistence (`redis-data` volume), so stream entries
 All services use `restart: unless-stopped`: after a reboot or a Docker Desktop restart, PostgreSQL,
 Redis (and core-api, worker, LiteLLM when their profiles were up) start again on their own; a container
 stopped explicitly with `docker compose stop` stays stopped.
+
+### API tokens (authentication)
+
+Every `/api/v1` request needs `Authorization: Bearer <token>`. Only the health endpoints are public. A
+token belongs to one user, and the user's role decides what the token may do:
+
+| Role | May |
+|------|-----|
+| `VIEWER` | read: every `GET /api/v1/**` |
+| `APPROVER` | what VIEWER may, plus approve / reject remediation proposals |
+| `ADMIN` | what APPROVER may, plus create incidents and see `/actuator/health` components |
+| `INGEST` | only `POST /api/v1/incidents` (for alert sources); it cannot read anything |
+
+Without a valid token the API answers 401 (`WWW-Authenticate: Bearer`). It gives the same answer for an
+unknown, revoked or expired token and for an inactive user. A valid token without the role answers 403.
+Both are `application/problem+json`, like the other errors. Anything outside this matrix is denied.
+Sessions, cookies, CSRF and form login are all off: every request carries its token.
+
+Tokens are managed by a CLI built into the core-api jar. It runs Flyway first and starts no web server.
+With Compose (rebuild the image first if it predates this feature: `docker compose -f
+infra/docker-compose.yml --profile worker build core-api`):
+
+```sh
+docker compose -f infra/docker-compose.yml --profile worker run --rm core-api create-token --user firman --role ADMIN --name laptop --expires-days 90
+docker compose -f infra/docker-compose.yml --profile worker run --rm core-api list-tokens
+docker compose -f infra/docker-compose.yml --profile worker run --rm core-api revoke-token --prefix ipt_AbC1
+```
+
+Without Docker, after `mvn -B -DskipTests package` and with the `POSTGRES_*` variables set:
+`java -jar target/core-api-0.1.0-SNAPSHOT.jar create-token --user firman --role ADMIN --name laptop`.
+
+- `create-token` prints the token **once**, on the first line of its output. Store it right away: it cannot
+  be shown again. A token is `ipt_` + 32 random bytes (base64url, 47 characters). The database keeps only
+  its SHA-256 and its first 8 characters (the prefix, e.g. `ipt_AbC1`), which is how list and revoke refer
+  to it. The user is created on first use with `--role`. For an existing user `--role` may be omitted, and
+  if given it must match (a token never changes a role). Without `--expires-days` (1..3650) the token
+  never expires.
+- `list-tokens` shows the prefix, user, role, name and the created / expires / revoked / last-used times.
+  It never shows the token or its hash.
+- `revoke-token --prefix` revokes the one active token with that prefix; the next request with it gets 401.
+- Each create and revoke writes an `audit_logs` row: entity `API_TOKEN`, actor `cli`, prefix but no token.
+- Exit codes: 0 done, 1 refused (unknown prefix, role mismatch, inactive user, ...), 2 usage error.
+
+`last_used_at` is updated at most once per minute per token, not on every request. Neither the token nor
+the `Authorization` header is ever logged. There is no OAuth / Keycloak yet: the upgrade path is
+described in [docs/architecture.md](docs/architecture.md#authentication-and-authorization).
+
+```sh
+TOKEN=ipt_...   # from create-token
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>
+```
+
+```powershell
+$headers = @{ Authorization = 'Bearer ipt_...' }   # from create-token
+Invoke-RestMethod 'http://localhost:8080/api/v1/incidents/<incident-id>' -Headers $headers
+```
+
+The examples below assume `TOKEN` (curl) or `$headers` (PowerShell) is set this way.
 
 ### AI processing with DeepSeek or Gemini (opt-in)
 
@@ -163,8 +221,8 @@ relying on them:
 | `AI_PRICE_OUTPUT_PER_MTOK_USD` | Output (completion) tokens |
 
 ```sh
-curl 'localhost:8080/api/v1/ai-usage/summary'                                   # last 24 hours
-curl 'localhost:8080/api/v1/ai-usage/summary?from=2026-12-01T00:00:00Z&to=2026-12-08T00:00:00Z'
+curl -H "Authorization: Bearer $TOKEN" 'localhost:8080/api/v1/ai-usage/summary'          # last 24 hours
+curl -H "Authorization: Bearer $TOKEN" 'localhost:8080/api/v1/ai-usage/summary?from=2026-12-01T00:00:00Z&to=2026-12-08T00:00:00Z'
 ```
 
 The summary returns total requests, requests per outcome, token sums, average and p95 latency, the total
@@ -196,22 +254,23 @@ investigation, with one `audit_logs` row each (actor `ai-agent-worker`). They ex
 `REMEDIATION_PROPOSAL_TTL_HOURS` (default 24, worker setting).
 
 ```sh
-curl localhost:8080/api/v1/incidents/<incident-id>/remediations
-curl -X POST localhost:8080/api/v1/remediations/<proposal-id>/approve -H 'Content-Type: application/json'   -d '{"actor": "alice"}'                      # HIGH risk: a "reason" is required as well
-curl -X POST localhost:8080/api/v1/remediations/<proposal-id>/reject -H 'Content-Type: application/json'   -d '{"actor": "alice", "reason": "Restart would drop in-flight payments"}'
-curl localhost:8080/api/v1/incidents/<incident-id>/audit-log
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/remediations
+curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/remediations/<proposal-id>/approve      # HIGH risk: send {"reason": ...} as well
+curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/remediations/<proposal-id>/reject -H 'Content-Type: application/json' -d '{"reason": "Restart would drop in-flight payments"}'
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/audit-log
 ```
 
 Rules: only a `PROPOSED` proposal can be decided, once (conditional `UPDATE ... WHERE status =
 'PROPOSED'`: of two concurrent approvals one gets 200, the other 409). Past `expires_at` a proposal is
 reported as `EXPIRED` and approving or rejecting it answers 409 (the first such attempt also marks it
-`EXPIRED` in the table, with an audit row by `core-api`). `actor` is always required; `reason` is required
-to reject and to approve a HIGH-risk action (400 otherwise). The status change and its audit row are
+`EXPIRED` in the table, with an audit row by `core-api`). Deciding needs an `APPROVER` or `ADMIN` token.
+The actor (`decidedBy`, audit `actor`) is the token's user. A body that still sends `actor` gets 400 `actor
+is derived from the API token; remove it from the request body`. The body (`{"reason": ...}`) is optional;
+`reason` is required to reject and to approve a HIGH-risk action (400 otherwise). The status change and its audit row are
 written in one transaction; `audit_logs` is append-only (a trigger refuses UPDATE and DELETE).
 
-**No authentication yet.** `actor` is taken from the request body as-is, so anyone who can reach the API
-can approve as anyone. This is acceptable for the demo stage only, and only because the executor is
-simulated; real authentication and authorization must come before any real executor exists.
+The approval rule is still role-based only: any APPROVER may approve any risk level. Per-risk policies
+(for example, a second approver for HIGH) must come before a real executor exists.
 
 ### Remediation execution (simulated)
 
@@ -247,8 +306,8 @@ The simulated executor (`simulated-v1`) returns a deterministic result per actio
 Docker or Kubernetes client, and that the execution path has no network client.
 
 ```sh
-curl localhost:8080/api/v1/remediations/<proposal-id>/execution     # 404 until the worker stored one
-curl localhost:8080/api/v1/incidents/<incident-id>/audit-log        # ... APPROVED, EXECUTION_STARTED, EXECUTION_SUCCEEDED
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/remediations/<proposal-id>/execution  # 404 until the worker stored one
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/audit-log     # ... APPROVED, EXECUTION_STARTED, EXECUTION_SUCCEEDED
 ```
 
 The same flow in Windows PowerShell 5.1. There, `Invoke-RestMethod` returns a JSON **array** as one object,
@@ -256,12 +315,13 @@ so pipe list responses (remediations, audit log) through `ForEach-Object { $_ }`
 
 ```powershell
 $api = 'http://localhost:8080/api/v1'
-Invoke-RestMethod "$api/incidents/<incident-id>/remediations" | ForEach-Object { $_ } |
+$headers = @{ Authorization = 'Bearer ipt_...' }   # an APPROVER or ADMIN token, from create-token
+Invoke-RestMethod "$api/incidents/<incident-id>/remediations" -Headers $headers | ForEach-Object { $_ } |
     Format-Table id, actionType, riskLevel, status
-Invoke-RestMethod -Method Post "$api/remediations/<proposal-id>/approve" -ContentType 'application/json' `
-    -Body '{"actor": "alice", "reason": "Errors started with the deploy"}'   # reason required for HIGH risk
-Invoke-RestMethod "$api/remediations/<proposal-id>/execution"                  # a single object: no ForEach-Object
-Invoke-RestMethod "$api/incidents/<incident-id>/audit-log" | ForEach-Object { $_ } |
+Invoke-RestMethod -Method Post "$api/remediations/<proposal-id>/approve" -Headers $headers `
+    -ContentType 'application/json' -Body '{"reason": "Errors started with the deploy"}'   # reason required for HIGH risk
+Invoke-RestMethod "$api/remediations/<proposal-id>/execution" -Headers $headers   # a single object: no ForEach-Object
+Invoke-RestMethod "$api/incidents/<incident-id>/audit-log" -Headers $headers | ForEach-Object { $_ } |
     Format-Table action, actor, createdAt
 ```
 
@@ -279,7 +339,7 @@ python -m agent_worker.enqueue_approved --apply    # one outbox event + one audi
 
 | Probe | Checks | Redis down | PostgreSQL down |
 |-------|--------|------------|-----------------|
-| core-api `/actuator/health` (diagnostic) | all components | 503, `redis: DOWN` | 503 |
+| core-api `/actuator/health` (diagnostic; components only for ADMIN tokens) | all components | 503, `redis: DOWN` | 503 |
 | core-api `/actuator/health/liveness` | process state | 200 | 200 |
 | core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
 | worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions` (V3, V5, V6) | unhealthy | unhealthy |
@@ -289,23 +349,26 @@ back. The worker cannot do anything without either dependency, so both are manda
 
 ## Endpoints
 
-| Method | Path                       | Notes                                                 |
-|--------|----------------------------|-------------------------------------------------------|
-| GET    | `/actuator/health`         | Diagnostic: every component (db, redis, diskSpace, …); 503 if any is down |
-| GET    | `/actuator/health/liveness` | Process alive; no external dependency |
-| GET    | `/actuator/health/readiness` | Ready to serve: PostgreSQL + app state. **Redis is not required** (Compose healthcheck) |
-| POST   | `/api/v1/incidents`        | 201 + `Location`; 400 problem+json on invalid input   |
-| GET    | `/api/v1/incidents/{id}`   | 200, or 404 problem+json when missing                 |
-| GET    | `/api/v1/incidents/{id}/investigation` | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
-| GET    | `/api/v1/ai-usage/summary?from=&to=` | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
-| GET    | `/api/v1/incidents/{id}/remediations` | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
-| POST   | `/api/v1/remediations/{id}/approve` | Body `{"actor", "reason"}`; 200; 400 blank `actor` or missing `reason` for HIGH risk; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
-| POST   | `/api/v1/remediations/{id}/reject` | Body `{"actor", "reason"}` (`reason` required); 200; 400; 404; 409 already decided / expired |
-| GET    | `/api/v1/remediations/{id}/execution` | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
-| GET    | `/api/v1/incidents/{id}/audit-log` | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`) in insertion order; 404 `Incident not found` |
+Every endpoint except the health ones needs `Authorization: Bearer <token>`: 401 without a valid token,
+403 when the token's role is not listed (see [API tokens](#api-tokens-authentication)).
+
+| Method | Path                       | Roles | Notes                                                 |
+|--------|----------------------------|-------|-------------------------------------------------------|
+| GET    | `/actuator/health`         | public | Overall status (`UP`/`DOWN`, 503 if any component is down). Components (db, redis, diskSpace, …) and details only with an ADMIN token |
+| GET    | `/actuator/health/liveness` | public | Process alive; no external dependency |
+| GET    | `/actuator/health/readiness` | public | Ready to serve: PostgreSQL + app state. **Redis is not required** (Compose healthcheck) |
+| POST   | `/api/v1/incidents`        | INGEST, ADMIN | 201 + `Location`; 400 problem+json on invalid input   |
+| GET    | `/api/v1/incidents/{id}`   | VIEWER, APPROVER, ADMIN | 200, or 404 problem+json when missing                 |
+| GET    | `/api/v1/incidents/{id}/investigation` | VIEWER, APPROVER, ADMIN | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
+| GET    | `/api/v1/ai-usage/summary?from=&to=` | VIEWER, APPROVER, ADMIN | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
+| GET    | `/api/v1/incidents/{id}/remediations` | VIEWER, APPROVER, ADMIN | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
+| POST   | `/api/v1/remediations/{id}/approve` | APPROVER, ADMIN | Optional body `{"reason"}`; actor = the token's user. 200; 400 missing `reason` for HIGH risk, or `actor` in the body; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
+| POST   | `/api/v1/remediations/{id}/reject` | APPROVER, ADMIN | Body `{"reason"}` (required); actor = the token's user. 200; 400; 404; 409 already decided / expired |
+| GET    | `/api/v1/remediations/{id}/execution` | VIEWER, APPROVER, ADMIN | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
+| GET    | `/api/v1/incidents/{id}/audit-log` | VIEWER, APPROVER, ADMIN | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`) in insertion order; 404 `Incident not found` |
 
 ```sh
-curl -X POST localhost:8080/api/v1/incidents -H 'Content-Type: application/json' -d '{
+curl -X POST localhost:8080/api/v1/incidents -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
   "source": "prometheus",
   "serviceName": "checkout",
   "severity": "HIGH",
@@ -416,7 +479,7 @@ worker starts only after core-api is healthy (migrations done); its own readines
 (`python -m agent_worker.health`, also its Compose healthcheck) still checks that the table exists.
 
 ```sh
-curl localhost:8080/api/v1/incidents/<incident-id>/investigation
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/investigation
 ```
 
 Run it in Docker together with the stack:
@@ -460,7 +523,8 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai config 
 
 What the suites cover:
 
-- **Java (107 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
+- **Java (187 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
+  authenticator), plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
   the usage summary), `RemediationIntegrationTest` (12 tests: V5 schema, approve/reject with audit rows,
@@ -468,8 +532,15 @@ What the suites cover:
   audit_logs, exactly one outbox event per approval), `RemediationExecutionIntegrationTest` (6 tests:
   approve writes one `remediation.approved` outbox event, reject/expiry write none, publishing to its own
   stream leaves `incident.created` alone, V6 schema, the execution endpoint), `HealthIntegrationTest`, and
-  `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
-  profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
+  `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP),
+  `SecurityIntegrationTest` (48 tests: the full role × endpoint matrix with 200/201/403, the same 401 for
+  missing, unknown, revoked and expired tokens and inactive users, public probes, health components for
+  ADMIN only, the token user as decision actor, `actor` in the body refused, `last_used_at` at most once
+  per minute), `TokenCliIntegrationTest` (5 tests: the token is printed once and only its hash is stored,
+  revoke gives 401, list shows no token or hash, refusals, Flyway on a fresh database and no web server),
+  and `ApiTokenLogSafetyIntegrationTest` (no token in the logs at TRACE, for accepted and refused requests
+  and the CLI). They use the `test` profile, which turns off the scheduled outbox publisher; tests call
+  `OutboxPublisher` directly. The auto-configured MockMvc sends an ADMIN token by default (`TestApiTokens`).
 - **Python (560 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
@@ -525,7 +596,8 @@ no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_
 throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
 `tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14` and
 `tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
-`RemediationIntegrationTest=12` and `RemediationExecutionIntegrationTest=6`. The
+`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=48`,
+`TokenCliIntegrationTest=5` and `ApiTokenLogSafetyIntegrationTest=1`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.
 

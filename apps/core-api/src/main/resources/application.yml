@@ -26,6 +26,9 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  autoconfigure:
+    # Authentication is by API token only (SecurityConfig); no in-memory user with a generated password.
+    exclude: org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration
 
 incident-platform:
   outbox:
@@ -45,9 +48,11 @@ management:
   endpoint:
     health:
       # /actuator/health is the diagnostic view: every indicator (db, redis, diskSpace, ...), and it is
-      # DOWN/503 when any of them is down. Components are listed (status only, no details) so it shows
-      # which dependency failed.
-      show-components: always
+      # DOWN/503 when any of them is down. It is public, but without an ADMIN API token it shows only the
+      # overall status; components and their details are for ADMIN tokens only (SecurityConfig).
+      show-components: when-authorized
+      show-details: when-authorized
+      roles: ADMIN
       probes:
         enabled: true
       group:

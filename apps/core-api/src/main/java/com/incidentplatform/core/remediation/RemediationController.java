@@ -1,11 +1,13 @@
 package com.incidentplatform.core.remediation;
 
 import com.incidentplatform.core.incident.IncidentNotFoundException;
+import com.incidentplatform.core.security.ApiPrincipal;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -16,7 +18,8 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Remediation proposals, their execution and their audit log. Approving records a human decision and queues a
  * {@code remediation.approved} event (outbox); the worker's simulated executor runs it, core-api never does.
- * No authentication yet: the actor comes from the request body (demo stage only).
+ * The actor of a decision is the owner of the API token (SecurityConfig: APPROVER or ADMIN); the body carries only
+ * the optional {@code reason}.
  */
 @RestController
 public class RemediationController {
@@ -32,14 +35,29 @@ public class RemediationController {
         return service.listForIncident(id);
     }
 
+    /** The body ({@code {"reason": ...}}) is optional: an approval of a LOW/MEDIUM action needs no reason. */
     @PostMapping("/api/v1/remediations/{id}/approve")
-    public RemediationProposal approve(@PathVariable UUID id, @Valid @RequestBody DecisionRequest request) {
-        return service.approve(id, request);
+    public RemediationProposal approve(@PathVariable UUID id,
+            @Valid @RequestBody(required = false) DecisionRequest request,
+            @AuthenticationPrincipal ApiPrincipal principal) {
+        return service.approve(id, checked(request), principal.username());
     }
 
     @PostMapping("/api/v1/remediations/{id}/reject")
-    public RemediationProposal reject(@PathVariable UUID id, @Valid @RequestBody DecisionRequest request) {
-        return service.reject(id, request);
+    public RemediationProposal reject(@PathVariable UUID id,
+            @Valid @RequestBody(required = false) DecisionRequest request,
+            @AuthenticationPrincipal ApiPrincipal principal) {
+        return service.reject(id, checked(request), principal.username());
+    }
+
+    private static DecisionRequest checked(DecisionRequest request) {
+        if (request == null) {
+            return DecisionRequest.empty();
+        }
+        if (request.sendsActor()) {
+            throw new ActorInRequestBodyException();
+        }
+        return request;
     }
 
     @GetMapping("/api/v1/incidents/{id}/audit-log")
@@ -66,6 +84,11 @@ public class RemediationController {
     @ExceptionHandler(RemediationProposalNotFoundException.class)
     ProblemDetail handleProposalNotFound(RemediationProposalNotFoundException ex) {
         return problem(HttpStatus.NOT_FOUND, "Remediation proposal not found", ex.getMessage());
+    }
+
+    @ExceptionHandler(ActorInRequestBodyException.class)
+    ProblemDetail handleActorInBody(ActorInRequestBodyException ex) {
+        return problem(HttpStatus.BAD_REQUEST, "Actor not allowed", ex.getMessage());
     }
 
     @ExceptionHandler(DecisionReasonRequiredException.class)

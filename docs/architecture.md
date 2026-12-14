@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the architecture as implemented (Task 001–004). Planned slices are marked as
+This document describes the architecture as implemented (Task 001–006). Planned slices are marked as
 such.
 
 ## Current flow
@@ -30,11 +30,13 @@ Approve                         POST /api/v1/remediations/{id}/approve (human de
   -> GET execution              GET /api/v1/remediations/{id}/execution (core-api, read-only)
 
 refused / invalid events     -> remediation.approved.dead-letter stream
+
+Every /api/v1 request      -> Authorization: Bearer <API token> (SHA-256 lookup in api_tokens, role check)
 ```
 
 | Component | Role |
 |-----------|------|
-| Spring Boot Core API | Accepts and serves incidents; writes domain events to the outbox; runs the outbox publisher; **reads** investigations |
+| Spring Boot Core API | Accepts and serves incidents; writes domain events to the outbox; runs the outbox publisher; **reads** investigations; authenticates API tokens (Spring Security) and hosts the token CLI |
 | PostgreSQL | System of record for incidents, the transactional outbox (`outbox_events`), and investigations (`investigations`). Schema managed by Flyway in core-api |
 | Redis Streams | Event transport. One stream per event type: `incident.created`, `remediation.approved` |
 | Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals with the **simulated** executor and is the only writer of `remediation_executions` |
@@ -43,18 +45,20 @@ refused / invalid events     -> remediation.approved.dead-letter stream
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
-profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V6, healthcheck
+profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V7, healthcheck
 `GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
 opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
 healthy (`depends_on … required: false`, so the `worker` profile alone does not need it).
 
 ### Health semantics
 
-- `/actuator/health`: **diagnostic**. Lists every component (`db`, `redis`, `diskSpace`, …, status
-  only) and is DOWN/503 when any of them is down.
-- `/actuator/health/liveness`: process alive (`livenessState`). No external dependency, so a broken
+- `/actuator/health`: **diagnostic**, public. It is DOWN/503 when any component (`db`, `redis`,
+  `diskSpace`, …) is down. Without a token (or with a non-ADMIN one) it shows only the overall status; the
+  components and their details are shown to ADMIN tokens only (`show-components` / `show-details:
+  when-authorized`, `roles: ADMIN`).
+- `/actuator/health/liveness` (public): process alive (`livenessState`). No external dependency, so a broken
   dependency never causes a restart.
-- `/actuator/health/readiness`: can the API serve requests (`readinessState` + `db`). **Redis is
+- `/actuator/health/readiness` (public, the Compose healthcheck): can the API serve requests (`readinessState` + `db`). **Redis is
   deliberately excluded**: no request touches Redis, and the outbox buffers events and retries while
   Redis is down. Hikari `connection-timeout` is 3 s, so with PostgreSQL down this answers 503 quickly
   instead of hanging for the 30 s default.
@@ -70,7 +74,11 @@ The worker investigates each new incident; the result is one investigation per i
 
 ## Endpoints
 
-- `GET /actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness` (see Health semantics)
+Every `/api/v1` endpoint needs an API token with the right role (see "Authentication and
+authorization"): 401 without a valid token, 403 with the wrong role.
+
+- `GET /actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness` (public; see Health
+  semantics)
 - `POST /api/v1/incidents`
 - `GET /api/v1/incidents/{id}`
 - `GET /api/v1/incidents/{id}/investigation`
@@ -82,9 +90,10 @@ The worker investigates each new incident; the result is one investigation per i
 - Remediation proposals (see "Remediation proposals and human approval"):
   - `GET /api/v1/incidents/{id}/remediations`, `GET /api/v1/incidents/{id}/audit-log` (404 for an unknown
     incident);
-  - `POST /api/v1/remediations/{id}/approve` and `/reject`, body `{"actor", "reason"}`: 200 with the
-    proposal; 400 blank actor, or missing reason (reject, or approve of a HIGH-risk action); 404 unknown
-    proposal; 409 not PROPOSED any more, expired, or (approve) no longer valid for the catalog.
+  - `POST /api/v1/remediations/{id}/approve` and `/reject` (APPROVER or ADMIN), optional body
+    `{"reason"}`; the actor is the token's user: 200 with the proposal; 400 missing reason (reject, or
+    approve of a HIGH-risk action) or an `actor` field in the body; 404 unknown proposal; 409 not PROPOSED
+    any more, expired, or (approve) no longer valid for the catalog.
   - `GET /api/v1/remediations/{id}/execution` (read-only): 200 with the execution; 404 `Remediation
     execution not found` while the worker has not stored one; 404 `Remediation proposal not found`.
 
@@ -96,6 +105,19 @@ timestamp.
 An outbox event (`outbox_events`) contains the event ID, aggregate type and ID, event type, the
 serialized event envelope (`payload`, `jsonb`), occurrence time, and publishing state:
 `published_at`, `stream_message_id`, `attempts`, `last_error`.
+
+### API users and tokens (`api_users`, `api_tokens`, Flyway V7)
+
+Written only by the token CLI in core-api, read by the request filter. The worker does not use them.
+
+| Column | Notes |
+|--------|-------|
+| `api_users.username` | Unique, `^[a-z0-9._-]{3,64}$` (the CLI lowercases its input) |
+| `api_users.role` | `VIEWER`, `INGEST`, `APPROVER`, `ADMIN` (CHECK) |
+| `api_users.active` | `false` makes every token of the user invalid |
+| `api_tokens.token_hash` | Lowercase hex SHA-256 of the full token, unique. The token itself is never stored |
+| `api_tokens.token_prefix` | First 8 characters (`ipt_` + 4), to name the token in list / revoke |
+| `api_tokens.name`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` | `expires_at` NULL = never; `revoked_at` NULL = active; `last_used_at` written at most once per minute |
 
 ### Investigations (`investigations`, Flyway V3)
 
@@ -618,10 +640,11 @@ Sanitizer, cooldown, retry limit and `ai_usage` are unchanged.
 Expiry uses the database clock (`now()`) for both `created_at`/`expires_at` and the check. Reads report
 a PROPOSED row past `expires_at` as `EXPIRED` without writing; there is no background job yet.
 
-**No authentication (demo stage only).** `actor` comes from the request body and is trusted as-is, so
-anyone who can reach the API can decide as anyone. That is acceptable only because the executor is
-simulated. Authentication, authorization (who may approve which risk) and a server-side actor are
-required before any real executor exists.
+**Actor.** Since Task 006 the actor of a decision is the user of the API token (an APPROVER or ADMIN
+token). It is written to `decided_by` and `audit_logs.actor`. A request body that still contains `actor`,
+even `null`, is refused with 400. An old client therefore gets an error instead of silently deciding as
+the token's user. Any APPROVER may still approve any risk level. Per-risk rules (for example two people
+for HIGH) are not implemented and must exist before a real executor does.
 
 ### Remediation execution (simulated)
 
@@ -679,6 +702,65 @@ and an HTTP endpoint for it in core-api would be unauthenticated. The cost is a 
 envelope, pinned by a field-name test against the Java record and an end-to-end test (queued row →
 published like `OutboxPublisher` → executed).
 
+## Authentication and authorization
+
+Task 006 adds per-user API tokens to core-api with Spring Security. It is stateless: no session, no
+cookie, no CSRF token (there is no cookie to protect), no form login and no HTTP basic.
+
+**Tokens.** A token is `ipt_` + 32 bytes from `SecureRandom`, base64url without padding (47 characters,
+256 bits). The database stores only its SHA-256 (hex) and its first 8 characters. A single fast hash is
+enough at this entropy: brute force is not feasible, so bcrypt would only add latency to every request.
+The token is printed once by the CLI and exists nowhere else.
+
+**Request filter** (`ApiTokenAuthenticationFilter`, before Spring's anonymous filter). It reads
+`Authorization: Bearer <token>` (the scheme is case-insensitive), hashes the token and runs one query. That
+query matches the hash and also checks that the token is not revoked, not expired (`now()` of the
+database) and that its user is active. Every invalid case returns no row, so the client cannot tell
+"unknown" from "revoked", "expired" or "inactive user": all of them are the same 401. A missing or invalid
+token leaves the request anonymous. The authorization rules then answer 401 where a token is needed, and
+the public health endpoints keep working. When PostgreSQL is unreachable the token cannot be checked and
+the answer is 503, not 401. `last_used_at` is updated only when it is NULL or at least a minute old. The
+`UPDATE` repeats that condition, so concurrent requests do not write twice in the same minute.
+
+**Access matrix.** The role hierarchy is ADMIN > APPROVER > VIEWER: a user is granted its own role and every
+role below it. INGEST is separate.
+
+| Request | Allowed |
+|---------|---------|
+| `GET /actuator/health/liveness`, `/readiness` | everyone |
+| `GET /actuator/health` | everyone (status only); components and details: ADMIN |
+| `POST /api/v1/incidents` | INGEST, ADMIN |
+| `GET /api/v1/**` | VIEWER, APPROVER, ADMIN (not INGEST) |
+| `POST /api/v1/remediations/{id}/approve`, `/reject` | APPROVER, ADMIN |
+| anything else | nobody (`denyAll`) |
+
+401 (`WWW-Authenticate: Bearer`) and 403 are `application/problem+json` with `type`, `title`, `status`,
+`detail` and `instance`, the same shape as the other errors of the API.
+
+**Token CLI.** `create-token`, `revoke-token` and `list-tokens` run from the core-api jar (`main` detects
+the command). They start a Spring context with `WebApplicationType.NONE`. Flyway therefore migrates first,
+no web server starts, and `SecurityConfig` is not loaded. The outbox poller is off and logging is at WARN.
+Each create and revoke writes an `audit_logs` row (entity `API_TOKEN`, entity id = token id, actor
+`cli`) in the same transaction. In Compose: `docker compose -f infra/docker-compose.yml --profile worker
+run --rm core-api <command>`.
+
+**Logging.** Neither the token nor the `Authorization` header is logged. Failures log only the exception
+class or the token id. A test drives accepted and refused requests and the CLI with the security, web
+and JDBC loggers at TRACE, then checks the captured output.
+
+**Upgrade path: OAuth 2.0 / OpenID Connect (Keycloak or another IdP).** Not implemented. The design
+keeps the change local:
+
+- core-api becomes an OAuth2 resource server (`spring-boot-starter-oauth2-resource-server`). JWTs are
+  validated against the IdP's JWKS, and a converter maps a roles claim to the same `ROLE_*` authorities.
+  The access matrix in `SecurityConfig` and the `@AuthenticationPrincipal`-based actor stay as they are.
+  Only the filter and `ApiPrincipal` construction change (username from `preferred_username` or `sub`).
+- Human users (approvers) sign in through the IdP: short-lived tokens, MFA and central offboarding. Alert
+  sources (INGEST) use the client-credentials flow, or keep a static API token during the migration.
+  Both filters can run side by side.
+- `api_users` / `api_tokens` can stay for machine clients or be dropped once every client uses the IdP.
+  The audit trail is unaffected, because `actor` is a plain username.
+
 ## Roadmap
 
 ### Next steps
@@ -692,8 +774,11 @@ published like `OutboxPublisher` → executed).
   `python -m agent_worker.backfill --apply` (dry-run first). Done for the local development database on
   2026-12-08 (8 incidents). The tool is idempotent, so running it again is harmless.
 
-- Remediation: authentication and authorization for decisions before any real executor; a real executor
-  would need per-action idempotency keys at the target and a review flow for `interrupted` executions.
+- Remediation: per-risk approval rules (e.g. two approvers for HIGH) before any real executor; a real
+  executor would need per-action idempotency keys at the target and a review flow for `interrupted`
+  executions.
+- Authentication: OAuth 2.0 / OIDC (Keycloak or another IdP) as described in "Authentication and
+  authorization"; until then tokens are managed with the core-api CLI.
   Databases with approvals from before Task 005b need one `python -m agent_worker.enqueue_approved
   --apply` (dry-run first). A periodic job could mark expired proposals; today that happens lazily on the
   next decision attempt.

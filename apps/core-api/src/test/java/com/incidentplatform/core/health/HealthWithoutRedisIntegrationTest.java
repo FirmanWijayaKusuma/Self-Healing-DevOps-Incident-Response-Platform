@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.incidentplatform.core.outbox.OutboxPublisher;
+import com.incidentplatform.core.security.TestApiTokens;
 import com.jayway.jsonpath.JsonPath;
 import java.util.Map;
 import java.util.UUID;
@@ -32,7 +33,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 @SpringBootTest(properties = {"spring.data.redis.host=127.0.0.1", "spring.data.redis.port=1"})
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
-@Import(HealthWithoutRedisIntegrationTest.PostgresOnly.class)
+@Import({HealthWithoutRedisIntegrationTest.PostgresOnly.class, TestApiTokens.class})
 @Testcontainers(disabledWithoutDocker = true)
 class HealthWithoutRedisIntegrationTest {
 

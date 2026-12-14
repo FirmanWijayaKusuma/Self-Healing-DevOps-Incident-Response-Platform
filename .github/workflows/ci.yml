@@ -97,6 +97,9 @@ jobs:
           --expect RemediationExecutionIntegrationTest=6
           --expect HealthIntegrationTest=3
           --expect HealthWithoutRedisIntegrationTest=3
+          --expect SecurityIntegrationTest=48
+          --expect TokenCliIntegrationTest=5
+          --expect ApiTokenLogSafetyIntegrationTest=1
           target/surefire-reports/TEST-*.xml
 
       - name: Upload test reports

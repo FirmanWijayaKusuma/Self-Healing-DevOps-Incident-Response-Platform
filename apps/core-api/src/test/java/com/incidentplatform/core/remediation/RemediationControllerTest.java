@@ -11,6 +11,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.incidentplatform.core.incident.IncidentNotFoundException;
+import com.incidentplatform.core.security.ApiRole;
+import com.incidentplatform.core.security.WebMvcTestSecurity;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -20,11 +22,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(RemediationController.class)
+@Import(WebMvcTestSecurity.class)
 class RemediationControllerTest {
 
     private static final UUID ID = UUID.fromString("7d1f6c1e-3d8a-4a55-9a43-0d2f4cbbd001");
@@ -72,63 +77,76 @@ class RemediationControllerTest {
     }
 
     @Test
-    void approveReturnsTheDecidedProposal() throws Exception {
-        when(service.approve(eq(ID), any())).thenReturn(proposal(ProposalStatus.APPROVED));
+    void approveDecidesAsTheTokenOwner() throws Exception {
+        when(service.approve(eq(ID), any(), eq("alice"))).thenReturn(proposal(ProposalStatus.APPROVED));
 
         mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\"}"))
+                        .header(HttpHeaders.AUTHORIZATION, WebMvcTestSecurity.bearer("alice", ApiRole.APPROVER))
+                        .content("{\"reason\":\"queue keeps growing\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("APPROVED"))
                 .andExpect(jsonPath("$.decidedBy").value("alice"));
-        verify(service).approve(ID, new DecisionRequest("alice", null));
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"{}", "{\"actor\":\"\"}", "{\"actor\":\"   \"}", "{\"actor\":null,\"reason\":\"x\"}"})
-    void actorIsRequired(String body) throws Exception {
-        for (String decision : List.of("approve", "reject")) {
-            mockMvc.perform(post("/api/v1/remediations/{id}/" + decision, ID)
-                            .contentType(MediaType.APPLICATION_JSON).content(body))
-                    .andExpect(status().isBadRequest());
-        }
-        verify(service, never()).approve(any(), any());
-        verify(service, never()).reject(any(), any());
+        verify(service).approve(ID, new DecisionRequest("queue keeps growing", Map.of()), "alice");
     }
 
     @Test
-    void tooLongActorOrReasonAndMissingBodyAre400() throws Exception {
-        String longActor = "a".repeat(101);
-        String longReason = "r".repeat(2001);
-        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"" + longActor + "\"}"))
-                .andExpect(status().isBadRequest());
+    void bodyIsOptional() throws Exception {
+        when(service.approve(eq(ID), any(), any())).thenReturn(proposal(ProposalStatus.APPROVED));
+        when(service.reject(eq(ID), any(), any())).thenReturn(proposal(ProposalStatus.REJECTED));
+
+        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID)).andExpect(status().isOk());
         mockMvc.perform(post("/api/v1/remediations/{id}/reject", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\",\"reason\":\"" + longReason + "\"}"))
+                        .content("{}"))
+                .andExpect(status().isOk());
+        verify(service).approve(ID, DecisionRequest.empty(), WebMvcTestSecurity.DEFAULT_ADMIN);
+        verify(service).reject(ID, DecisionRequest.empty(), WebMvcTestSecurity.DEFAULT_ADMIN);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"actor\":\"alice\"}", "{\"actor\":\"\"}", "{\"actor\":null,\"reason\":\"x\"}",
+            "{\"reason\":\"x\",\"actor\":\"mallory\"}"})
+    void actorInTheBodyIs400(String body) throws Exception {
+        for (String decision : List.of("approve", "reject")) {
+            mockMvc.perform(post("/api/v1/remediations/{id}/" + decision, ID)
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.title").value("Actor not allowed"))
+                    .andExpect(jsonPath("$.detail").value(
+                            "actor is derived from the API token; remove it from the request body"));
+        }
+        verify(service, never()).approve(any(), any(), any());
+        verify(service, never()).reject(any(), any(), any());
+    }
+
+    @Test
+    void tooLongReasonAndMalformedBodyAre400() throws Exception {
+        String longReason = "r".repeat(2001);
+        mockMvc.perform(post("/api/v1/remediations/{id}/reject", ID).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"" + longReason + "\"}"))
                 .andExpect(status().isBadRequest());
-        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON))
+        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":"))
                 .andExpect(status().isBadRequest());
-        verify(service, never()).approve(any(), any());
-        verify(service, never()).reject(any(), any());
+        verify(service, never()).approve(any(), any(), any());
+        verify(service, never()).reject(any(), any(), any());
     }
 
     @Test
     void serviceErrorsMapToProblemDetails() throws Exception {
-        when(service.approve(eq(ID), any())).thenThrow(new RemediationProposalNotFoundException(ID));
-        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\"}"))
+        when(service.approve(eq(ID), any(), any())).thenThrow(new RemediationProposalNotFoundException(ID));
+        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.title").value("Remediation proposal not found"));
 
-        when(service.reject(eq(ID), any())).thenThrow(new DecisionReasonRequiredException("A reason is required"));
-        mockMvc.perform(post("/api/v1/remediations/{id}/reject", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\"}"))
+        when(service.reject(eq(ID), any(), any()))
+                .thenThrow(new DecisionReasonRequiredException("A reason is required"));
+        mockMvc.perform(post("/api/v1/remediations/{id}/reject", ID))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.title").value("Reason required"));
 
-        when(service.approve(eq(ID), any())).thenThrow(ProposalConflictException.alreadyDecided(ID,
+        when(service.approve(eq(ID), any(), any())).thenThrow(ProposalConflictException.alreadyDecided(ID,
                 ProposalStatus.REJECTED));
-        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\"}"))
+        mockMvc.perform(post("/api/v1/remediations/{id}/approve", ID))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.title").value("Remediation proposal already decided"));
     }
@@ -167,8 +185,7 @@ class RemediationControllerTest {
 
     @Test
     void malformedIdIs400() throws Exception {
-        mockMvc.perform(post("/api/v1/remediations/not-a-uuid/approve").contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"actor\":\"alice\"}"))
+        mockMvc.perform(post("/api/v1/remediations/not-a-uuid/approve"))
                 .andExpect(status().isBadRequest());
     }
 }

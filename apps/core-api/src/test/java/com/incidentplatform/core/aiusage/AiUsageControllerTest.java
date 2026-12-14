@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.incidentplatform.core.security.WebMvcTestSecurity;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
@@ -28,7 +29,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(AiUsageController.class)
-@Import(AiUsageControllerTest.FixedClock.class)
+@Import({AiUsageControllerTest.FixedClock.class, WebMvcTestSecurity.class})
 class AiUsageControllerTest {
 
     static final Instant NOW = Instant.parse("2026-12-11T12:00:00Z");

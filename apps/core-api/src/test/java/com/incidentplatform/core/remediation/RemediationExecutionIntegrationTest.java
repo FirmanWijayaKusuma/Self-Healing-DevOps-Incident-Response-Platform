@@ -9,6 +9,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.incidentplatform.core.TestcontainersConfiguration;
 import com.incidentplatform.core.outbox.OutboxPublisher;
+import com.incidentplatform.core.security.ApiRole;
+import com.incidentplatform.core.security.TestApiTokens;
 import com.jayway.jsonpath.JsonPath;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +25,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -51,6 +54,9 @@ class RemediationExecutionIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private TestApiTokens tokens;
 
     @Autowired
     private JdbcTemplate jdbc;
@@ -94,8 +100,10 @@ class RemediationExecutionIntegrationTest {
         return id;
     }
 
-    private ResultActions decide(UUID id, String decision, String body) throws Exception {
+    /** Approve or reject as {@code user}, an APPROVER: the actor comes from the API token, not the body. */
+    private ResultActions decide(UUID id, String decision, String user, String body) throws Exception {
         return mockMvc.perform(post("/api/v1/remediations/{id}/" + decision, id)
+                .header(HttpHeaders.AUTHORIZATION, tokens.bearer(user, ApiRole.APPROVER))
                 .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
@@ -110,9 +118,9 @@ class RemediationExecutionIntegrationTest {
     void approvalWritesExactlyOneRemediationApprovedOutboxEvent() throws Exception {
         UUID id = proposal("SCALE_UP", "{\"targetService\":\"checkout\",\"replicas\":4}", "MEDIUM", "24 hours");
 
-        decide(id, "approve", "{\"actor\":\"alice\"}").andExpect(status().isOk());
-        decide(id, "approve", "{\"actor\":\"bob\"}").andExpect(status().isConflict());
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"too late\"}").andExpect(status().isConflict());
+        decide(id, "approve", "alice", "{}").andExpect(status().isOk());
+        decide(id, "approve", "bob", "{}").andExpect(status().isConflict());
+        decide(id, "reject", "bob", "{\"reason\":\"too late\"}").andExpect(status().isConflict());
 
         List<Map<String, Object>> rows = outboxRows(id);
         assertThat(rows).hasSize(1);
@@ -147,7 +155,7 @@ class RemediationExecutionIntegrationTest {
     void rejectionWritesNoEvent() throws Exception {
         UUID id = proposal("CLEAR_CACHE", "{\"targetService\":\"checkout\"}", "LOW", "24 hours");
 
-        decide(id, "reject", "{\"actor\":\"bob\",\"reason\":\"cache is fine\"}").andExpect(status().isOk());
+        decide(id, "reject", "bob", "{\"reason\":\"cache is fine\"}").andExpect(status().isOk());
 
         assertThat(outboxRows(id)).isEmpty();
     }
@@ -158,9 +166,9 @@ class RemediationExecutionIntegrationTest {
         UUID highRisk = proposal("ROLLBACK_DEPLOYMENT", "{\"targetService\":\"checkout\"}", "HIGH", "24 hours");
         UUID wrongService = proposal("RESTART_SERVICE", "{\"targetService\":\"payments\"}", "MEDIUM", "24 hours");
 
-        decide(expired, "approve", "{\"actor\":\"alice\"}").andExpect(status().isConflict());
-        decide(highRisk, "approve", "{\"actor\":\"alice\"}").andExpect(status().isBadRequest());
-        decide(wrongService, "approve", "{\"actor\":\"alice\"}").andExpect(status().isConflict());
+        decide(expired, "approve", "alice", "{}").andExpect(status().isConflict());
+        decide(highRisk, "approve", "alice", "{}").andExpect(status().isBadRequest());
+        decide(wrongService, "approve", "alice", "{}").andExpect(status().isConflict());
 
         assertThat(jdbc.queryForObject("SELECT status FROM remediation_proposals WHERE id = ?", String.class, expired))
                 .isEqualTo("EXPIRED");
@@ -175,7 +183,7 @@ class RemediationExecutionIntegrationTest {
         Long incidentEntriesBefore = redis.opsForStream().size("incident.created");
         UUID secondIncident = createIncident("payments");
         UUID id = proposal("ROLLBACK_DEPLOYMENT", "{\"targetService\":\"checkout\"}", "HIGH", "24 hours");
-        decide(id, "approve", "{\"actor\":\"alice\",\"reason\":\"Errors started with v2.14.0.\"}")
+        decide(id, "approve", "alice", "{\"reason\":\"Errors started with v2.14.0.\"}")
                 .andExpect(status().isOk());
 
         publisher.publishPending();
@@ -207,7 +215,7 @@ class RemediationExecutionIntegrationTest {
     @Test
     void executionEndpointIs404UntilTheWorkerStoresAnExecution() throws Exception {
         UUID id = proposal("SCALE_UP", "{\"targetService\":\"checkout\",\"replicas\":3}", "MEDIUM", "24 hours");
-        decide(id, "approve", "{\"actor\":\"alice\"}").andExpect(status().isOk());
+        decide(id, "approve", "alice", "{}").andExpect(status().isOk());
 
         mockMvc.perform(get("/api/v1/remediations/{id}/execution", id))
                 .andExpect(status().isNotFound())

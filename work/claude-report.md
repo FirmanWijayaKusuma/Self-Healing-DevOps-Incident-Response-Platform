@@ -1,5 +1,136 @@
 # Claude Code Report
 
+## Task 006: per-user API token authentication in core-api (Spring Security)
+
+Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested on the local stack (11/11 checks). Docker Desktop was running and all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. The local stack's database was not written: the CLI smoke test used a throwaway PostgreSQL container. No token or secret value appears in this report.
+
+### 1. Change
+
+- **Flyway V7** (`V7__create_api_users_and_tokens.sql`; V1..V6 unchanged):
+  - `api_users`: username unique and `^[a-z0-9._-]{3,64}$`; role CHECK `VIEWER/INGEST/APPROVER/ADMIN`; `active`; timestamps.
+  - `api_tokens`: `user_id` FK; `name`; `token_hash` (unique, CHECK 64 lowercase hex); `token_prefix` (CHECK `ipt_` + 4); `created_at`, `expires_at`, `revoked_at`, `last_used_at`. CHECKs: expiry after creation, revocation not before creation.
+- **Tokens** (`ApiTokens`): `ipt_` + 32 `SecureRandom` bytes, base64url without padding (47 chars). Stored as SHA-256 hex plus the 8-character prefix only.
+- **Stateless Spring Security** (`SecurityConfig`, `ApiTokenAuthenticationFilter`, `DatabaseApiTokenAuthenticator`, `SecurityProblems`):
+  - Bearer header only. CSRF, form login, HTTP basic, logout, request cache and sessions are all off.
+  - One query checks hash, not revoked, not expired (database clock) and user active.
+  - Missing or invalid token → anonymous → 401 where a token is required. Every invalid case gets the same body.
+  - Wrong role → 403. Both are `application/problem+json` (`type/title/status/detail/instance`), plus `WWW-Authenticate: Bearer` on 401.
+  - Database unreachable during the check → 503.
+  - `last_used_at` is touched only when NULL or at least a minute old, with the same condition inside the UPDATE.
+  - The default in-memory user auto-configuration is excluded.
+- **Access matrix:**
+  - Probes are public.
+  - `/actuator/health` is public with the summary only; components and details need ADMIN (`when-authorized`, `roles: ADMIN`).
+  - `POST /api/v1/incidents`: INGEST, ADMIN.
+  - `GET /api/v1/**`: VIEWER, APPROVER, ADMIN.
+  - approve / reject: APPROVER, ADMIN.
+  - Everything else: `denyAll`.
+  - The hierarchy ADMIN > APPROVER > VIEWER is applied by granting every reachable role (`ApiRole.authorities()`).
+- **Approve / reject:**
+  - The actor is `@AuthenticationPrincipal ApiPrincipal.username()`, written to `decided_by` and `audit_logs.actor`.
+  - `DecisionRequest` is now `reason` plus a `@JsonAnySetter` map. `actor` (even `null`) → 400 "actor is derived from the API token; remove it from the request body".
+  - The body is optional. Reason rules, 409s, expiry and the outbox event are unchanged.
+- **CLI in the jar** (`TokenCli`, `ApiTokenService`):
+  - `main` dispatches `create-token` / `revoke-token` / `list-tokens` to a Spring context with `WebApplicationType.NONE`, so Flyway runs first and no web server starts. The outbox poller is off, logging is WARN, and `SecurityConfig` is `@ConditionalOnWebApplication`.
+  - `create-token` creates the user when missing (role from `--role`), refuses a role mismatch or an inactive user, and prints the token once as the first stdout line.
+  - `revoke-token` refuses unknown or ambiguous prefixes. `list-tokens` shows prefix, user, role, name and times, never the token or hash.
+  - Create and revoke write `audit_logs` (entity `API_TOKEN`, entity id = token id, actor `cli`, details without the token).
+  - Exit codes: 0 / 1 refused / 2 usage.
+- **Unchanged:** the Python worker (except one test constant), LiteLLM, outbox, executor, `enqueue_approved`, backfill and the Docker healthcheck (`/actuator/health/readiness`).
+
+### 2. Files
+
+- Created (main):
+  - `security/ApiRole.java`, `ApiPrincipal.java`, `ApiTokens.java`
+  - `security/ApiTokenAuthenticator.java`, `DatabaseApiTokenAuthenticator.java`, `ApiTokenAuthenticationFilter.java`
+  - `security/SecurityProblems.java`, `SecurityConfig.java`
+  - `security/ApiTokenService.java`, `TokenCommandException.java`, `TokenCli.java`
+  - `remediation/ActorInRequestBodyException.java`
+  - `db/migration/V7__create_api_users_and_tokens.sql`
+- Created (test):
+  - `security/SecurityIntegrationTest.java`, `TokenCliIntegrationTest.java`, `ApiTokenLogSafetyIntegrationTest.java`
+  - `security/ApiTokenAuthenticationFilterTest.java`, `ApiTokensTest.java`, `TokenCliTest.java`
+  - Support: `security/TestApiTokens.java`, `WebMvcTestSecurity.java`, `SecurityTestSupport.java`, and `clitest/CliTestApplication.java`.
+- Modified:
+  - `pom.xml` (`spring-boot-starter-security`), `application.yml`, `CoreApiApplication.java`
+  - `remediation/DecisionRequest.java`, `RemediationController.java`, `RemediationService.java`
+  - Tests: `TestcontainersConfiguration.java` (imports `TestApiTokens`); the four `@WebMvcTest` classes (import `WebMvcTestSecurity`); `RemediationControllerTest`, `RemediationIntegrationTest`, `RemediationExecutionIntegrationTest` (actor from per-user APPROVER tokens, no `actor` in bodies); `HealthWithoutRedisIntegrationTest`
+  - `.github/workflows/ci.yml` (`--expect` for the three new Testcontainers classes)
+  - `apps/ai-agent-worker/tests/test_persistence.py` (`LATEST_MIGRATION = 7`, so the worker suites run against a schema with V7)
+  - `infra/docker-compose.yml` (comment only: V1..V7)
+  - `README.md`, `docs/architecture.md`, this report.
+
+### 3. Validation
+
+| Check | Result |
+|-------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK |
+| `cd apps/core-api && mvn -B test` | **187 tests, 0 failures, 0 errors, 0 skipped** (was 107). `SecurityIntegrationTest` 48, `TokenCliIntegrationTest` 5, `ApiTokenLogSafetyIntegrationTest` 1 |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **560 passed, 0 skipped** (`test_persistence` now applies V1..V7) |
+| Token pattern `ipt_` + 43 chars in the full Maven output and `target/surefire-reports` | 0 matches |
+| Jar smoke test (`mvn -DskipTests package`, `java -jar target/core-api-0.1.0-SNAPSHOT.jar ...` against a throwaway `postgres:17-alpine`) | usage error → exit 2; `create-token` → exit 0, 47-char token on line 1 only, nothing on stderr; `list-tokens` without the token; `revoke-token` → 0, again → 1 "no active token"; Flyway at V7; audit rows `API_TOKEN TOKEN_CREATED cli`, `API_TOKEN TOKEN_REVOKED cli`. Container stopped (`--rm`) |
+
+Tests required by the task, where they are:
+
+- **401:**
+  - no token, wrong token, revoked, expired, inactive user, `Basic`, malformed: `SecurityIntegrationTest.missingTokenIs401`, `everyInvalidTokenGetsTheSame401` (byte-identical bodies).
+  - revoked by the CLI: `TokenCliIntegrationTest.revokedTokenIs401`.
+- **403 / 200 / 201:** `accessMatrix` (9 endpoints × 4 roles, expectations written out explicitly) and `anythingOutsideTheMatrixIsDenied`.
+- **Approve actor:** `decisionsAreRecordedAsTheTokenOwner` (`decided_by` and audit actor), plus the remediation integration tests using alice/bob APPROVER tokens.
+- **`actor` in body → 400:** `RemediationControllerTest.actorInTheBodyIs400` (approve and reject, incl. `null`), and `SecurityIntegrationTest.actorInTheBodyIsRefusedAndChangesNothing`.
+- **Health:** `probesArePublic`, `healthShowsComponentsOnlyToAdmin`.
+- **CLI:**
+  - `createPrintsTheTokenOnceAndStoresOnlyItsHash` (also checks that no row of `api_tokens` / `api_users` / `audit_logs` contains the token).
+  - `listShowsPrefixesButNeverTokensOrHashes`, `refusesWhatItCannotDoSafely`.
+  - `migratesAFreshDatabaseFirstAndStartsNoWebServer`: a fresh container, with `server.port` pointing at a port the test keeps bound.
+  - `TokenCliTest` (13 usage errors → exit 2 before any context).
+- **last_used_at:** `lastUsedAtIsWrittenAtMostOncePerMinute`: the row's `xmin` does not change across requests within the minute; 50 s old → unchanged; 61 s old → updated. Also `ApiTokensTest.lastUsedIsTouchedOnlyWhenUnsetOrAMinuteOld`.
+- **Logs:** `ApiTokenLogSafetyIntegrationTest` (security, web, JDBC and app loggers at TRACE: 200, 403, 401 unknown, 401 revoked, 400, and a CLI create; neither the tokens nor their random parts appear) and `ApiTokenAuthenticationFilterTest.databaseFailureIs503AndLogsNoToken`.
+
+### 4. Decisions (for review)
+
+1. **SHA-256, not bcrypt.** With 256 bits of entropy brute force is not feasible. An exact match on a unique hash is one indexed lookup per request.
+2. **Validity in one SQL query, using the database clock.** Unknown, revoked, expired and inactive all return "no row". The 401 cannot leak which one it was, and the app server's clock does not matter.
+3. **The filter never rejects by itself.** An invalid token only leaves the request anonymous; the authorization rules decide. This keeps the public health endpoints working with a bad header and gives one 401 path, the entry point.
+4. **Hierarchy by granting reachable roles** instead of a `RoleHierarchy` bean: explicit, and the same authorities feed Actuator's `roles: ADMIN` check.
+5. **`actor` refused even when `null`** (`@JsonAnySetter` sees the key). Other unknown fields are still ignored, as before.
+6. **Approve/reject body optional.** With `actor` gone, an approval of a LOW/MEDIUM action has nothing to send. Before, a missing body was a 400 because `actor` was required.
+7. **CLI in the same jar with `WebApplicationType.NONE`**, rather than a separate Spring profile or HTTP endpoint. There is no unauthenticated bootstrap endpoint, and the first ADMIN token can only be created by someone with shell access to the deployment.
+8. **`create-token` never changes an existing user's role** (mismatch → exit 1). Role changes are deliberately not part of this task.
+9. **Tests:** integration tests get a default ADMIN token through a `MockMvcBuilderCustomizer`, so the old tests needed no per-request header. The security tests build their own MockMvc with the real filter chain and no default header. CLI tests start the CLI context from `CliTestApplication`: the same scan as `CoreApiApplication`, minus `@TestConfiguration` classes, which a plain `SpringApplication` would otherwise pick up from the test classpath.
+
+### 5. Smoke test on the local stack (run by the user)
+
+The core-api image was rebuilt and tokens were created with the CLI (`docker compose ... run --rm core-api create-token ...`). All 11 checks passed. No token or token prefix is recorded here.
+
+| # | Check | Result |
+|---|-------|--------|
+| 1 | `create-token` for three users: `firman` (ADMIN), `viewer-demo` (VIEWER), `alertmanager` (INGEST); `list-tokens` | Tokens created; the list shows prefixes only, never a token |
+| 2 | `GET /actuator/health/readiness` without a token | 200 |
+| 3 | `POST /api/v1/incidents` without a token and with a fake token | 401 both |
+| 4 | `POST /api/v1/incidents` with the VIEWER token | 403 |
+| 5 | `POST /api/v1/incidents` with the INGEST token | 201 |
+| 6 | `GET` with the INGEST token | 403 |
+| 7 | `GET` with the VIEWER and ADMIN tokens | 200 |
+| 8 | approve with the VIEWER token | 403 |
+| 9 | approve with `"actor"` in the body | 400 |
+| 10 | approve with the ADMIN token | 200. Audit log of the incident: `PROPOSED`, `PROPOSED`, `APPROVED` (actor `firman`, taken from the token), `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED` |
+| 11 | `revoke-token` for the VIEWER token, then a request with it | 401 |
+
+Cleanup: the smoke-test VIEWER and INGEST tokens were revoked afterwards; the ADMIN token of `firman` stays active.
+
+### 6. Blockers
+
+None.
+
+### 7. Follow-ups (suggested)
+
+- Bootstrap the first ADMIN token on each environment (`docker compose -f infra/docker-compose.yml --profile worker run --rm core-api create-token --user <name> --role ADMIN --name <device>`) after rebuilding the core-api image. Every API client (curl scripts, alert sources) now needs a token. Alert sources should get an `INGEST` token.
+- Per-risk approval rules (e.g. a second approver for HIGH) before any real executor.
+- OAuth 2.0 / OIDC (Keycloak or another IdP) as a resource server: upgrade path in `docs/architecture.md` → "Authentication and authorization".
+- Optional: CLI commands to deactivate a user or change a role; a metric for 401/403 rates.
+
 ## Task 005b: simulated execution of APPROVED remediation proposals
 
 Date: 2026-12-11 · Status: **Implemented and validated. Docker Desktop was running and all suites are green with 0 skipped tests. Not committed, not pushed (review pending).** No code touches real infrastructure: no subprocess, no Docker/Kubernetes SDK, no HTTP call to an external system. `infra/.env` and `graphify-out/` were not touched, and `enqueue_approved --apply` was not run against the local database. No secret value appears in this report.
