@@ -1,5 +1,140 @@
 # Claude Code Report
 
+## Task 005b: simulated execution of APPROVED remediation proposals
+
+Date: 2026-12-11 · Status: **Implemented and validated. Docker Desktop was running and all suites are green with 0 skipped tests. Not committed, not pushed (review pending).** No code touches real infrastructure: no subprocess, no Docker/Kubernetes SDK, no HTTP call to an external system. `infra/.env` and `graphify-out/` were not touched, and `enqueue_approved --apply` was not run against the local database. No secret value appears in this report.
+
+### 1. Change
+
+- **core-api, approval → outbox event:**
+  - `RemediationService.approve` now writes the `remediation.approved` outbox event in the same transaction as the conditional status UPDATE and the `APPROVED` audit row.
+  - `RemediationEvents` holds the envelope and the payload record: `proposalId`, `incidentId`, `actionType`, `parameters`, `riskLevel`, `approvedBy`, `approvedAt`. The eventId is the envelope's; `occurredAt` = `approvedAt` = `decided_at`.
+  - Reject and expiry write no event.
+  - `OutboxPublisher` is unchanged: the stream key is the event type, so the event lands in its own stream `remediation.approved` and `incident.created` is untouched.
+- **core-api, read-only endpoint `GET /api/v1/remediations/{id}/execution`:**
+  - 200 with the execution;
+  - 404 `Remediation execution not found` while none exists, 404 `Remediation proposal not found` for an unknown proposal.
+  - Other endpoint contracts are unchanged.
+- **Flyway V6 `remediation_executions`:**
+  - Columns: `id`, `proposal_id` (FK, UNIQUE), `event_id` (UNIQUE), `status` RUNNING|SUCCEEDED|FAILED (CHECK), `executor`, `result` JSONB, `error` TEXT, `started_at`, `finished_at`, `created_at`, `updated_at`.
+  - CHECKs: `finished_at` NULL exactly while RUNNING; `result` only for SUCCEEDED (and required); `error` exactly for FAILED (1..2000); `finished_at >= started_at`.
+  - V1–V5 are unchanged.
+- **Worker, new consumer** (`remediation_executor.py`, `execution_store.py`):
+  - Stream `remediation.approved`, group `remediation-executors`, dead-letter `remediation.approved.dead-letter`.
+  - Runs in the same process as the incident consumer, each in its own thread with its own Redis client and PostgreSQL pool. If either loop ends, both stop and Compose restarts the worker.
+  - The run loop (readiness gate, Redis/PostgreSQL backoff, `XAUTOCLAIM`) was extracted unchanged into `ReconnectingConsumer` and is shared by both consumers. The existing consumer tests pass without changes.
+  - Per entry:
+    1. Invalid envelope/payload → dead-letter + XACK.
+    2. Redis lock per proposal.
+    3. One transaction under the proposal's row lock:
+       - execution already SUCCEEDED/FAILED → XACK;
+       - stale RUNNING → FAILED `interrupted; manual review required` + audit `EXECUTION_FAILED` + XACK, **never re-run**;
+       - not APPROVED / catalog failure / event ≠ stored proposal → audit `EXECUTION_REFUSED` + dead-letter;
+       - otherwise INSERT RUNNING + audit `EXECUTION_STARTED`, committed **before** the executor runs.
+    4. Executor.
+    5. SUCCEEDED/FAILED + audit, in one transaction, then XACK.
+  - Audit actor: `remediation-executor`.
+- **Executor** (`executor.py`):
+  - The `RemediationExecutor` protocol and `SimulatedExecutor` (`simulated-v1`), deterministic per action, e.g. `ROLLBACK_DEPLOYMENT` → `{"rolledBackTo": "previous"}`.
+  - `REMEDIATION_EXECUTOR` accepts only `simulated`; any other value stops the worker at startup with `agent-worker: invalid configuration: REMEDIATION_EXECUTOR must be one of ('simulated',) ...` (exit 2).
+  - `SIMULATED_EXECUTOR_FAIL_ACTIONS` (comma-separated, validated against the catalog, default empty).
+  - Both settings were added to `docker-compose.yml` and `infra/.env.example` (non-secret values).
+- **Health:** `python -m agent_worker.health` checks both consumer groups and the tables of V3, V5 and V6.
+- **Enqueue command** `python -m agent_worker.enqueue_approved` (dry-run by default, `--apply`):
+  - It targets APPROVED proposals that have neither an execution nor a `remediation.approved` outbox row.
+  - `--apply` writes, per proposal and in its own transaction under the row lock, the same envelope to `outbox_events` (never straight to Redis) plus an audit row `EXECUTION_ENQUEUED` by `enqueue-approved`.
+  - The eventId is UUID5 of the proposal id, so it is idempotent, also when run concurrently.
+- **Docs:** README.md, apps/ai-agent-worker/README.md and docs/architecture.md were updated. Two stale "V1..V3" mentions in README were corrected to V1..V6.
+
+### 2. Design decisions (for review)
+
+1. **Claim before execution, never re-run.** `UNIQUE(proposal_id)` and a RUNNING row committed before the executor runs give at-most-once execution per proposal.
+   - A RUNNING row found later means "unknown whether it ran", so it is closed as FAILED for manual review instead of being retried.
+   - Consequence: if PostgreSQL fails after the executor ran but before the result is stored, that result is lost to manual review rather than repeated. This is acceptable for a simulated executor; a real one would need per-action idempotency keys at the target.
+2. **Redis lock per proposal on top of the row lock.** The row lock serializes decisions. The Redis lock (TTL `LOCK_TTL_MS`) keeps a concurrent second delivery from mistaking an in-flight RUNNING row for a crashed one. This relies on the executor finishing well within the lock TTL, which the simulated executor does.
+3. **PostgreSQL is the source of truth for the execution, not the event.**
+   - The executor runs the stored proposal's action and parameters.
+   - The event must match the stored row (incidentId, actionType, parameters, riskLevel, approvedBy), and the stored row is re-checked against the catalog (risk and parameters, `targetService` = the incident's `serviceName`). A mismatch is refused.
+4. **Refusals are audited and dead-lettered.**
+   - An unknown proposal gets an audit row with `incident_id` NULL; the entity is the event's proposalId.
+   - Purely malformed events are only dead-lettered, because there is no trustworthy proposal to audit.
+5. **One process, two threads** rather than a second Compose service. This keeps one image, one healthcheck and one set of settings. The streams, consumer groups, dead-letter streams, Redis clients and pools are all separate.
+6. **Enqueue command in the worker, not core-api.**
+   - Why: it is an operator command with a dry-run, like `backfill`, and a core-api endpoint for it would be unauthenticated.
+   - Cost: a second writer of the envelope. It is pinned by a test comparing the payload field names with the Java record, and by an end-to-end test (queued row → published like `OutboxPublisher` → executed).
+7. **Invalid configuration now exits cleanly with code 2** for every setting (one stderr line instead of a traceback). Before, a bad value also stopped startup, but with a Python traceback.
+
+### 3. Validation (Docker Desktop running)
+
+| Check | Result |
+|-------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK |
+| `docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q` | OK (the worker gets `REMEDIATION_EXECUTOR=simulated`, empty fail list) |
+| `cd apps/core-api && mvn -B test` | **107 tests, 0 failures, 0 errors, 0 skipped** (99 before + 8) |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **560 passed, 0 skipped** (498 before + 62) |
+| `check_test_reports.py` with every `--expect` of `ci.yml` | OK, including the new `RemediationExecutionIntegrationTest=6`, `tests.test_remediation_execution_persistence=14`, `tests.test_enqueue_approved=5` |
+| `python -m agent_worker.enqueue_approved` (dry-run, local DB) | Exit 1: `relation "remediation_executions" does not exist; core-api must apply the Flyway migrations (V5, V6)`. The running core-api container is the Task 005a image (Flyway at V5). A read-only query shows what the dry-run will list once V6 is applied: **1 proposal**, `7b219a19-e9ab-42c6-90cc-888511714379`, `ROLLBACK_DEPLOYMENT`, HIGH, approved by `firman` (the Task 005a smoke test). |
+| Worker startup with `REMEDIATION_EXECUTOR=kubectl` | Exit 2 with the message above |
+| Secret scan of the diff | 0 key patterns; the three keys in `.env.example` stay empty |
+
+New tests:
+
+- **Java:**
+  - `RemediationExecutionIntegrationTest` (6) covers:
+    - exactly one outbox event per approval (and none for a second approve or a later reject);
+    - none for reject, expiry, a HIGH approval without reason, or a catalog failure;
+    - publishing to `remediation.approved` with `incident.created` unaffected;
+    - the execution endpoint;
+    - the V6 constraints.
+  - `RemediationControllerTest` +2: the execution endpoint returns 200 and both 404s.
+  - `RemediationIntegrationTest`: the concurrent double approval now also asserts exactly one outbox event.
+- **Python:**
+  - `test_remediation_executor.py` (43) covers:
+    - the simulated results;
+    - settings and startup failure;
+    - the compose/.env.example defaults;
+    - the Java record contract;
+    - the refusal rules;
+    - invalid events dead-lettered without touching the database;
+    - Redis and PostgreSQL outages leaving the event pending with the executor uncalled;
+    - the two-thread run loop;
+    - the static check: no `subprocess`/`docker`/`kubernetes` (and similar) imports or `os.system` calls in the package, no network client on the execution path.
+  - `test_remediation_execution_persistence.py` (14, Testcontainers V1..V6) covers:
+    - SUCCEEDED with 2 audit rows;
+    - FAILED via `SIMULATED_EXECUTOR_FAIL_ACTIONS`;
+    - duplicates executed once;
+    - stale RUNNING → interrupted, executor not called;
+    - PROPOSED/REJECTED/EXPIRED and catalog-invalid proposals dead-lettered;
+    - event mismatch and unknown proposal;
+    - PostgreSQL down → pending, executor not called;
+    - the claim visible to other connections before the executor runs;
+    - an eventId reused across proposals;
+    - readiness without V6.
+  - `test_enqueue_approved.py` (5, Testcontainers) covers: the dry-run writes nothing; `--apply` writes outbox + audit and a second run queues 0; a proposal that stopped qualifying is skipped; the queued event is executed end to end; PostgreSQL down → exit 1.
+- **Adjusted:** `test_persistence.py` now has `LATEST_MIGRATION = 6`.
+
+### 4. Blockers / open points
+
+- No blockers.
+- **Deploy order:** rebuild and start core-api first so Flyway applies V6. Until then the new worker reports not ready and waits, and the dry-run above fails with the message shown.
+- **After deploying:** run `python -m agent_worker.enqueue_approved` (dry-run), then `--apply` once, to queue the one proposal approved before this task. Not done here, as requested.
+- **No authentication yet:** `actor` comes from the request body. This is acceptable only because the executor is simulated, and must be fixed before any real executor.
+
+### 5. Smoke test on the local stack with real DeepSeek (run by the user after deployment)
+
+No secret value appears here. `infra/.env` was not changed.
+
+- **Enqueue path** (old proposal `7b219a19`, `ROLLBACK_DEPLOYMENT`, `checkout`):
+  - dry-run listed 1 proposal; `--apply` gave `queued=1`; a second `--apply` gave `queued=0` (idempotent);
+  - execution `SUCCEEDED`, executor `simulated-v1`, result `rolledBackTo=previous`.
+- **Direct approval path** (incident "payments OOMKilled after deploy v3.2.0"):
+  - 2 proposals: `NOTIFY_ONCALL` (LOW) and `ROLLBACK_DEPLOYMENT` (HIGH);
+  - approving `NOTIFY_ONCALL` → execution `SUCCEEDED`, `simulated-v1`, result `notified=oncall`;
+  - audit log: `PROPOSED`, `PROPOSED`, `APPROVED` (firman), `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED` (`remediation-executor`);
+  - `ROLLBACK_DEPLOYMENT` stayed `PROPOSED` and was not executed.
+- **README follow-up:** in Windows PowerShell 5.1, `Invoke-RestMethod` returns a JSON array as one object. README had no PowerShell examples yet. A PowerShell block was added to "Remediation execution (simulated)": the remediations list and the audit log are piped through `| ForEach-Object { $_ }`.
+- The commit is "feat: execute approved remediations with simulated executor". Its hash and the git status are in the final answer of this task.
+
 ## Task 005a: remediation proposals with human approval and audit log
 
 Date: 2026-12-11 · Status: **Implemented and validated. Docker Desktop was running and all suites are green with 0 skipped tests. Not committed, not pushed (review pending).** Nothing is executed in this task: an approval only records the decision. `infra/.env` and `graphify-out/` were not touched. No secret value appears in this report.

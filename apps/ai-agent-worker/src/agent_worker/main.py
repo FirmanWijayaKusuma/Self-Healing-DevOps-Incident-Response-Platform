@@ -1,4 +1,11 @@
-"""Entry point: `python -m agent_worker.main` (or the `agent-worker` script)."""
+"""Entry point: `python -m agent_worker.main` (or the `agent-worker` script).
+
+Runs two consumers in one process, each in its own thread with its own Redis client and PostgreSQL pool:
+  * incident.created     -> investigations (+ remediation proposals)  [StreamConsumer]
+  * remediation.approved -> simulated execution of APPROVED proposals [RemediationExecutionConsumer]
+When either loop ends (shutdown signal, or a dependency that stayed down), the other is stopped too, so the
+container restarts the whole worker.
+"""
 
 from __future__ import annotations
 
@@ -15,9 +22,12 @@ from redis.retry import Retry
 
 from agent_worker.ai_usage import BestEffortUsageRecorder, PostgresUsageRepository, UsageRecorder
 from agent_worker.config import Settings
+from agent_worker.execution_store import PostgresExecutionRepository
+from agent_worker.executor import build_executor
 from agent_worker.persistence import PostgresInvestigationRepository, build_pool
 from agent_worker.processor import InvestigationProcessor, PlaceholderInvestigationProcessor
-from agent_worker.redis_consumer import DependencyUnavailableError, StreamConsumer
+from agent_worker.redis_consumer import DependencyUnavailableError, ReconnectingConsumer, StreamConsumer
+from agent_worker.remediation_executor import RemediationExecutionConsumer
 
 log = logging.getLogger("agent_worker")
 
@@ -93,12 +103,55 @@ def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
             "off (AI_PRICE_INPUT_PER_MTOK_USD / AI_PRICE_OUTPUT_PER_MTOK_USD not set)")
         log.info("ai retry: base=%gs max=%gs jitter=%gs", settings.ai_retry_base_delay_s,
                  settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
-        log.info("remediation proposals: stored for human approval (never executed), expire after %dh",
+        log.info("remediation proposals: stored for human approval, expire after %dh",
                  settings.remediation_proposal_ttl_hours)
+    log.info("remediation executor=%s (simulated: no real infrastructure is touched) stream=%s group=%s "
+             "fail_actions=%s", settings.remediation_executor, settings.remediation_stream_key,
+             settings.remediation_consumer_group, ",".join(settings.simulated_executor_fail_actions) or "none")
+
+
+def run_consumers(consumers: list[ReconnectingConsumer], stop: threading.Event) -> int:
+    """Runs each consumer's loop in its own thread until `stop` is set. The first loop to end (normally or not)
+    sets `stop` for the others. Returns 0 after a clean shutdown, 1 when a loop gave up or crashed."""
+    failed: list[str] = []
+
+    def run(consumer: ReconnectingConsumer) -> None:
+        try:
+            consumer.run(stop)
+        except DependencyUnavailableError:
+            failed.append(type(consumer).__name__)
+        except Exception:
+            log.exception("%s crashed", type(consumer).__name__)
+            failed.append(type(consumer).__name__)
+        finally:
+            stop.set()
+
+    threads = [threading.Thread(target=run, args=(consumer,), name=type(consumer).__name__, daemon=True)
+               for consumer in consumers]
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
+        for thread in threads:
+            thread.join(timeout=0.5)  # short joins keep the main thread responsive to SIGINT/SIGTERM
+    if failed:
+        log.error("worker stopping: %s ended with an error", ", ".join(failed))
+    return 1 if failed else 0
+
+
+def load_settings() -> Settings | None:
+    """Settings from the environment, or None (after printing why) when they are invalid, e.g. an unknown
+    REMEDIATION_EXECUTOR. The worker then exits with status 2 instead of starting."""
+    try:
+        return Settings.from_env()
+    except ValueError as exc:
+        print(f"agent-worker: invalid configuration: {exc}", file=sys.stderr)
+        return None
 
 
 def main() -> int:
-    settings = Settings.from_env()
+    settings = load_settings()
+    if settings is None:
+        return 2
     logging.basicConfig(
         level=settings.log_level,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -113,15 +166,16 @@ def main() -> int:
     processor, close_processor = build_processor(settings, client, usage)
     log_startup(settings, processor)
     repository = PostgresInvestigationRepository(pool, settings.remediation_proposal_ttl_hours)
-    consumer = StreamConsumer(client, settings, processor, repository)
+    investigations = StreamConsumer(client, settings, processor, repository)
+    executor_client = build_client(settings)
+    executor_pool = build_pool(settings)
+    executions = RemediationExecutionConsumer(executor_client, settings, build_executor(settings),
+                                              PostgresExecutionRepository(executor_pool))
     try:
-        consumer.run(stop)
-        return 0
-    except DependencyUnavailableError:
-        return 1
+        return run_consumers([investigations, executions], stop)
     finally:
-        pool.close()
-        client.close()
+        for resource in (pool, executor_pool, client, executor_client):
+            resource.close()
         close_processor()
 
 

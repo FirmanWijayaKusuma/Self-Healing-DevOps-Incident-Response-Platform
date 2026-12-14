@@ -85,6 +85,26 @@ public class RemediationRepository {
                 instant(rs, "created_at")), incidentId);
     }
 
+    /** The execution of a proposal (V6, written by the worker's remediation executor); core-api only reads it. */
+    public Optional<RemediationExecution> findExecution(UUID proposalId) {
+        return jdbc.query("""
+                SELECT id, proposal_id, event_id, status, executor, result::text AS result, error, started_at,
+                       finished_at, created_at, updated_at
+                FROM remediation_executions WHERE proposal_id = ?
+                """, (rs, row) -> new RemediationExecution(
+                rs.getObject("id", UUID.class),
+                rs.getObject("proposal_id", UUID.class),
+                rs.getObject("event_id", UUID.class),
+                rs.getString("status"),
+                rs.getString("executor"),
+                rs.getString("result") == null ? null : json.readValue(rs.getString("result"), JSON_OBJECT),
+                rs.getString("error"),
+                instant(rs, "started_at"),
+                instant(rs, "finished_at"),
+                instant(rs, "created_at"),
+                instant(rs, "updated_at")), proposalId).stream().findFirst();
+    }
+
     private RemediationProposal proposal(ResultSet rs, int row) throws SQLException {
         return new RemediationProposal(
                 rs.getObject("id", UUID.class),

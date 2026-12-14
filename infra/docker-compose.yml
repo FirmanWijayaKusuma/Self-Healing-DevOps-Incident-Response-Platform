@@ -72,7 +72,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
-  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway V1..V3.
+  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V6).
+  # One process, two consumers: incident.created -> investigations, remediation.approved -> simulated execution.
   ai-agent-worker:
     profiles: ["worker"]
     build:
@@ -107,17 +108,21 @@ services:
       AI_PRICE_CACHED_INPUT_PER_MTOK_USD: ${AI_PRICE_CACHED_INPUT_PER_MTOK_USD:-}
       AI_PRICE_OUTPUT_PER_MTOK_USD: ${AI_PRICE_OUTPUT_PER_MTOK_USD:-}
       REMEDIATION_PROPOSAL_TTL_HOURS: ${REMEDIATION_PROPOSAL_TTL_HOURS:-24}  # hours a remediation proposal can be approved
+      # Execution of APPROVED proposals (stream remediation.approved, group remediation-executors). Only the
+      # simulated executor exists: it never touches real infrastructure. Any other value stops the worker at startup.
+      REMEDIATION_EXECUTOR: ${REMEDIATION_EXECUTOR:-simulated}
+      SIMULATED_EXECUTOR_FAIL_ACTIONS: ${SIMULATED_EXECUTOR_FAIL_ACTIONS:-}  # e.g. SCALE_UP,CLEAR_CACHE: fail on purpose (demo)
     depends_on:
       redis:
         condition: service_healthy
       postgres:
         condition: service_healthy
       core-api:
-        condition: service_healthy            # Flyway V1..V3 done; the worker readiness gate stays as a second check
+        condition: service_healthy            # Flyway migrations done; the worker readiness gate stays as a second check
       litellm:
         condition: service_healthy
         required: false                       # only when profile "ai" is active; placeholder mode needs no gateway
-    # Healthy = Redis reachable with the consumer group AND PostgreSQL reachable with table `investigations`.
+    # Healthy = Redis reachable with both consumer groups AND PostgreSQL reachable with the tables of V3, V5, V6.
     # Both are mandatory for the worker (it reads from Redis and writes to PostgreSQL).
     healthcheck:
       test: ["CMD", "python", "-m", "agent_worker.health"]

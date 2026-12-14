@@ -1,8 +1,8 @@
 """Readiness probe: `python -m agent_worker.health` exits 0 when Redis and PostgreSQL are usable.
 
-Used by the Docker Compose healthcheck. It checks the same things the worker checks before it polls:
-Redis answers PING and has the consumer group, and PostgreSQL is reachable with the `investigations`
-table migrated.
+Used by the Docker Compose healthcheck. It checks the same things the worker's two consumers check before they
+poll: Redis answers PING and has both consumer groups (incident.created / incident-investigators and
+remediation.approved / remediation-executors), and PostgreSQL is reachable with the tables of V3, V5 and V6.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 
 from agent_worker.config import Settings
+from agent_worker.execution_store import ExecutionRepository, PostgresExecutionRepository
 from agent_worker.persistence import (
     DatabaseUnavailableError,
     InvestigationRepository,
@@ -22,14 +23,19 @@ from agent_worker.persistence import (
 )
 
 
-def check_dependencies(client: redis.Redis, repository: InvestigationRepository, settings: Settings) -> list[str]:
-    """Returns the list of problems; empty means ready. Redis and PostgreSQL are both mandatory."""
+def check_dependencies(client: redis.Redis, repository: InvestigationRepository, settings: Settings,
+                       execution_repository: ExecutionRepository | None = None) -> list[str]:
+    """Returns the list of problems; empty means ready. Redis and PostgreSQL are both mandatory. With an
+    `execution_repository`, the remediation executor's consumer group and tables are checked too."""
     problems: list[str] = []
+    groups_to_check = [(settings.stream_key, settings.consumer_group)]
+    if execution_repository is not None:
+        groups_to_check.append((settings.remediation_stream_key, settings.remediation_consumer_group))
     try:
         client.ping()
-        groups = {g["name"] for g in client.xinfo_groups(settings.stream_key)}
-        if settings.consumer_group not in groups:
-            problems.append(f"redis: consumer group '{settings.consumer_group}' missing")
+        for stream, group in groups_to_check:
+            if group not in {g["name"] for g in client.xinfo_groups(stream)}:
+                problems.append(f"redis: consumer group '{group}' missing")
     except redis.ResponseError as exc:
         problems.append(f"redis: {exc}")
     except (redis.ConnectionError, redis.TimeoutError) as exc:
@@ -37,6 +43,8 @@ def check_dependencies(client: redis.Redis, repository: InvestigationRepository,
 
     try:
         repository.check_ready()
+        if execution_repository is not None:
+            execution_repository.check_ready()
     except DatabaseUnavailableError as exc:
         problems.append(f"postgresql: {exc}")
     return problems
@@ -50,7 +58,8 @@ def check(settings: Settings) -> list[str]:
                          socket_connect_timeout=3, socket_timeout=3, retry=Retry(NoBackoff(), 0))
     pool = build_pool(settings)
     try:
-        return check_dependencies(client, PostgresInvestigationRepository(pool), settings)
+        return check_dependencies(client, PostgresInvestigationRepository(pool), settings,
+                                  PostgresExecutionRepository(pool))
     finally:
         client.close()
         pool.close()

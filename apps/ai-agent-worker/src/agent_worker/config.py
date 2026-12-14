@@ -6,7 +6,7 @@ import os
 import re
 import socket
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from psycopg.conninfo import make_conninfo
 
@@ -18,6 +18,8 @@ PROCESSOR_MODES = ("placeholder", "ai", "gemini")
 AI_PROVIDERS = ("gemini", "deepseek")
 AI_FALLBACKS = ("none", "placeholder")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+# Remediation executors. Only the simulated one exists: nothing in this worker touches real infrastructure.
+REMEDIATION_EXECUTORS = ("simulated",)
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,15 @@ class Settings:
     # Remediation proposals expire this many hours after they are stored (expires_at); core-api refuses to
     # approve an expired proposal. 1..720 (30 days).
     remediation_proposal_ttl_hours: int = 24
+    # Remediation executor (Task 005b): consumes remediation.approved with its own consumer group and
+    # dead-letter stream; the other stream settings (batch, block, claim idle, lock TTL, reconnect) are shared.
+    remediation_stream_key: str = "remediation.approved"
+    remediation_consumer_group: str = "remediation-executors"
+    remediation_dead_letter_stream: str = "remediation.approved.dead-letter"
+    # "simulated" is the only valid value; anything else stops the worker at startup.
+    remediation_executor: str = "simulated"
+    # actionTypes the simulated executor fails on purpose (demo of the FAILED path); empty = none.
+    simulated_executor_fail_actions: tuple[str, ...] = ()
     # True when PROCESSOR_MODE was given as the legacy "gemini" (normalized to "ai"); not a constructor arg.
     legacy_processor_mode: bool = field(default=False, init=False, compare=False)
 
@@ -90,12 +101,14 @@ class Settings:
         if not 1 <= self.remediation_proposal_ttl_hours <= 720:
             raise ValueError("REMEDIATION_PROPOSAL_TTL_HOURS must be between 1 and 720, "
                              f"got {self.remediation_proposal_ttl_hours}")
+        self._validate_remediation_executor()
         if self.claim_min_idle_ms < 0:
             raise ValueError(f"claim_min_idle_ms must not be negative, got {self.claim_min_idle_ms}")
         if self.reconnect_initial_delay_s < 0 or self.reconnect_max_delay_s < self.reconnect_initial_delay_s:
             raise ValueError("reconnect delays must satisfy 0 <= initial <= max")
         for name in ("redis_host", "postgres_host", "postgres_db", "postgres_user", "stream_key",
-                     "consumer_group", "consumer_name", "dead_letter_stream", "key_prefix"):
+                     "consumer_group", "consumer_name", "dead_letter_stream", "key_prefix",
+                     "remediation_stream_key", "remediation_consumer_group", "remediation_dead_letter_stream"):
             if not getattr(self, name).strip():
                 raise ValueError(f"{name} must not be blank")
         if self.processor_mode not in PROCESSOR_MODES:
@@ -118,6 +131,32 @@ class Settings:
             raise ValueError(f"ai_provider must be one of {AI_PROVIDERS}, got '{self.ai_provider}'")
         if self.ai_enabled:
             self._validate_ai()
+
+    def _validate_remediation_executor(self) -> None:
+        from agent_worker.remediation import CATALOG
+
+        if self.remediation_executor not in REMEDIATION_EXECUTORS:
+            raise ValueError(f"REMEDIATION_EXECUTOR must be one of {REMEDIATION_EXECUTORS} (only the simulated "
+                             f"executor exists; nothing touches real infrastructure), got "
+                             f"'{self.remediation_executor}'")
+        unknown = [action for action in self.simulated_executor_fail_actions if action not in CATALOG]
+        if unknown:
+            raise ValueError(f"SIMULATED_EXECUTOR_FAIL_ACTIONS has actionType(s) {unknown} that are not in the "
+                             f"remediation catalog {tuple(CATALOG)}")
+        streams = {self.stream_key, self.dead_letter_stream, self.remediation_stream_key,
+                   self.remediation_dead_letter_stream}
+        if len(streams) != 4:
+            raise ValueError("the incident and remediation streams (and their dead-letter streams) must differ")
+
+    def for_remediation_executor(self) -> Settings:
+        """These settings with the remediation stream, group and dead-letter stream in the generic stream_key /
+        consumer_group / dead_letter_stream fields, for the shared run loop (ReconnectingConsumer). The incident
+        streams move into the remediation_* fields (a swap), so the "four distinct streams" check still holds."""
+        return replace(self, stream_key=self.remediation_stream_key,
+                       consumer_group=self.remediation_consumer_group,
+                       dead_letter_stream=self.remediation_dead_letter_stream,
+                       remediation_stream_key=self.stream_key,
+                       remediation_dead_letter_stream=self.dead_letter_stream)
 
     @property
     def pricing(self) -> Pricing:
@@ -218,4 +257,16 @@ class Settings:
             ai_price_cached_input_per_mtok_usd=get("AI_PRICE_CACHED_INPUT_PER_MTOK_USD", ""),
             ai_price_output_per_mtok_usd=get("AI_PRICE_OUTPUT_PER_MTOK_USD", ""),
             remediation_proposal_ttl_hours=int(get("REMEDIATION_PROPOSAL_TTL_HOURS", "24")),
+            remediation_stream_key=get("REMEDIATION_STREAM_KEY", "remediation.approved"),
+            remediation_consumer_group=get("REMEDIATION_CONSUMER_GROUP", "remediation-executors"),
+            remediation_dead_letter_stream=get("REMEDIATION_DEAD_LETTER_STREAM", "remediation.approved.dead-letter"),
+            remediation_executor=get("REMEDIATION_EXECUTOR", "simulated").lower(),
+            simulated_executor_fail_actions=parse_action_list(env.get("SIMULATED_EXECUTOR_FAIL_ACTIONS", "")),
         )
+
+
+def parse_action_list(raw: str) -> tuple[str, ...]:
+    """'SCALE_UP, clear_cache,' -> ('SCALE_UP', 'CLEAR_CACHE'): comma-separated, blanks dropped, upper-cased,
+    duplicates removed (first occurrence kept)."""
+    actions = (part.strip().upper() for part in raw.split(","))
+    return tuple(dict.fromkeys(action for action in actions if action))

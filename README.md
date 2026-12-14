@@ -17,8 +17,8 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V3 in src/main/resources/db/migration)
-apps/ai-agent-worker/     Python Redis Streams consumer; writes investigations to PostgreSQL (see its README)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V6 in src/main/resources/db/migration)
+apps/ai-agent-worker/     Python Redis Streams consumers: investigations and simulated remediation execution (see its README)
 infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
                           LiteLLM gateway under profile "ai"
 infra/litellm/config.yaml LiteLLM gateway config (routes gemini/*; secrets come from the environment)
@@ -42,7 +42,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V3, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V6, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -170,11 +170,12 @@ curl 'localhost:8080/api/v1/ai-usage/summary?from=2026-12-01T00:00:00Z&to=2026-1
 The summary returns total requests, requests per outcome, token sums, average and p95 latency, the total
 estimated cost (and how many requests it covers), and the same figures per provider/model.
 
-### Remediation proposals (human approval; nothing is executed)
+### Remediation proposals (human approval, simulated execution)
 
 With the AI processor, the model may add up to 3 `proposedActions` to its answer. Only actions from the
-catalog (allowlist) are kept; **no action is ever executed**: a person approves or rejects each proposal,
-and the decision is only recorded.
+catalog (allowlist) are kept. A person approves or rejects each proposal; an approved proposal is then run
+by the worker's **simulated** executor (see [Remediation execution](#remediation-execution-simulated)).
+Nothing in this repository touches real infrastructure.
 
 | Action | Risk | Parameters (all required, nothing else allowed) |
 |--------|------|------------------------------------------------|
@@ -209,8 +210,70 @@ to reject and to approve a HIGH-risk action (400 otherwise). The status change a
 written in one transaction; `audit_logs` is append-only (a trigger refuses UPDATE and DELETE).
 
 **No authentication yet.** `actor` is taken from the request body as-is, so anyone who can reach the API
-can approve as anyone. This is acceptable for the demo stage only; real authentication and authorization
-must come before any action is executed.
+can approve as anyone. This is acceptable for the demo stage only, and only because the executor is
+simulated; real authentication and authorization must come before any real executor exists.
+
+### Remediation execution (simulated)
+
+Approving a proposal also writes a `remediation.approved` event to the outbox, in the same transaction as
+the status change and its audit row. The outbox publisher sends it to its own Redis stream,
+`remediation.approved` (the stream key is the event type, so `incident.created` is unchanged). Reject and
+expiry write no event. The worker consumes the stream with the consumer group `remediation-executors`:
+
+1. It checks the event against PostgreSQL under the proposal's row lock. The proposal must still be
+   `APPROVED`, its parameters must pass the catalog (`targetService` = the incident's `serviceName`), and
+   the event must match the stored proposal. If not, it writes an `EXECUTION_REFUSED` audit row and sends
+   the event to `remediation.approved.dead-letter`. Nothing is executed.
+2. **Claim before execution:** in one transaction it inserts a `RUNNING` row in `remediation_executions`
+   (Flyway V6, `UNIQUE(proposal_id)`) and an `EXECUTION_STARTED` audit row.
+3. It runs the executor, then sets `SUCCEEDED` (with `result`) or `FAILED` (with `error`) and writes the
+   `EXECUTION_SUCCEEDED` / `EXECUTION_FAILED` audit row in one transaction. Then it acknowledges the event
+   (`XACK`).
+
+Each proposal is executed at most once. A duplicate event for a proposal whose execution is `SUCCEEDED` or
+`FAILED` is only acknowledged. A `RUNNING` row left by a worker that died mid-execution becomes `FAILED`
+with `interrupted; manual review required` (audit `EXECUTION_FAILED`); the action is **not** run again.
+Redis/PostgreSQL outages leave the event pending without calling the executor. Audit actor:
+`remediation-executor`.
+
+| Setting | Default | Notes |
+|---------|---------|-------|
+| `REMEDIATION_EXECUTOR` | `simulated` | The only valid value; anything else stops the worker at startup with a clear message (exit 2) |
+| `SIMULATED_EXECUTOR_FAIL_ACTIONS` | empty | Comma-separated actionTypes that fail on purpose (demo of `FAILED`), e.g. `SCALE_UP,CLEAR_CACHE` |
+
+The simulated executor (`simulated-v1`) returns a deterministic result per action, e.g.
+`ROLLBACK_DEPLOYMENT` → `{"simulated": true, "actionType": "ROLLBACK_DEPLOYMENT", "targetService":
+"checkout", "rolledBackTo": "previous"}`. A test checks that the worker package imports no `subprocess`,
+Docker or Kubernetes client, and that the execution path has no network client.
+
+```sh
+curl localhost:8080/api/v1/remediations/<proposal-id>/execution     # 404 until the worker stored one
+curl localhost:8080/api/v1/incidents/<incident-id>/audit-log        # ... APPROVED, EXECUTION_STARTED, EXECUTION_SUCCEEDED
+```
+
+The same flow in Windows PowerShell 5.1. There, `Invoke-RestMethod` returns a JSON **array** as one object,
+so pipe list responses (remediations, audit log) through `ForEach-Object { $_ }` to get one row per item:
+
+```powershell
+$api = 'http://localhost:8080/api/v1'
+Invoke-RestMethod "$api/incidents/<incident-id>/remediations" | ForEach-Object { $_ } |
+    Format-Table id, actionType, riskLevel, status
+Invoke-RestMethod -Method Post "$api/remediations/<proposal-id>/approve" -ContentType 'application/json' `
+    -Body '{"actor": "alice", "reason": "Errors started with the deploy"}'   # reason required for HIGH risk
+Invoke-RestMethod "$api/remediations/<proposal-id>/execution"                  # a single object: no ForEach-Object
+Invoke-RestMethod "$api/incidents/<incident-id>/audit-log" | ForEach-Object { $_ } |
+    Format-Table action, actor, createdAt
+```
+
+Proposals approved **before** this feature have no event. Queue them through the outbox (never straight to
+Redis); the command is dry-run by default:
+
+```sh
+cd apps/ai-agent-worker
+python -m agent_worker.enqueue_approved            # lists APPROVED proposals without execution and without event
+python -m agent_worker.enqueue_approved --apply    # one outbox event + one audit row (actor enqueue-approved) each;
+                                                   # stable UUID5 eventId, row lock per proposal: safe to re-run
+```
 
 ### Health semantics
 
@@ -219,7 +282,7 @@ must come before any action is executed.
 | core-api `/actuator/health` (diagnostic) | all components | 503, `redis: DOWN` | 503 |
 | core-api `/actuator/health/liveness` | process state | 200 | 200 |
 | core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
-| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + consumer group, PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs` (V3, V5) | unhealthy | unhealthy |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions` (V3, V5, V6) | unhealthy | unhealthy |
 
 core-api does not need Redis to serve requests: the outbox keeps every event and retries until Redis is
 back. The worker cannot do anything without either dependency, so both are mandatory for it.
@@ -236,9 +299,10 @@ back. The worker cannot do anything without either dependency, so both are manda
 | GET    | `/api/v1/incidents/{id}/investigation` | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
 | GET    | `/api/v1/ai-usage/summary?from=&to=` | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
 | GET    | `/api/v1/incidents/{id}/remediations` | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
-| POST   | `/api/v1/remediations/{id}/approve` | Body `{"actor", "reason"}`; 200; 400 blank `actor` or missing `reason` for HIGH risk; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision only |
+| POST   | `/api/v1/remediations/{id}/approve` | Body `{"actor", "reason"}`; 200; 400 blank `actor` or missing `reason` for HIGH risk; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
 | POST   | `/api/v1/remediations/{id}/reject` | Body `{"actor", "reason"}` (`reason` required); 200; 400; 404; 409 already decided / expired |
-| GET    | `/api/v1/incidents/{id}/audit-log` | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`) in insertion order; 404 `Incident not found` |
+| GET    | `/api/v1/remediations/{id}/execution` | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
+| GET    | `/api/v1/incidents/{id}/audit-log` | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`) in insertion order; 404 `Incident not found` |
 
 ```sh
 curl -X POST localhost:8080/api/v1/incidents -H 'Content-Type: application/json' -d '{
@@ -304,7 +368,10 @@ docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.
 
 ## Python worker (consumer)
 
-`apps/ai-agent-worker` consumes `incident.created` with consumer group **`incident-investigators`**:
+`apps/ai-agent-worker` runs two consumers in one process (one thread each). The second one,
+`remediation.approved` / **`remediation-executors`**, is described in
+[Remediation execution](#remediation-execution-simulated). The first consumes `incident.created` with
+consumer group **`incident-investigators`**:
 
 - validates the envelope and payload; invalid or unsupported events go to the
   `incident.created.dead-letter` stream and are acknowledged, so the worker never crashes on them;
@@ -393,15 +460,17 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai config 
 
 What the suites cover:
 
-- **Java (99 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
+- **Java (107 tests)**: unit and `@WebMvcTest` tests, plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
   the usage summary), `RemediationIntegrationTest` (12 tests: V5 schema, approve/reject with audit rows,
   reason rules, expiry, a real concurrent double approval with one 200 and one 409, append-only
-  audit_logs), `HealthIntegrationTest`, and
+  audit_logs, exactly one outbox event per approval), `RemediationExecutionIntegrationTest` (6 tests:
+  approve writes one `remediation.approved` outbox event, reject/expiry write none, publishing to its own
+  stream leaves `incident.created` alone, V6 schema, the execution endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP). They use the `test`
   profile, which turns off the scheduled outbox publisher; tests call `OutboxPublisher` directly.
-- **Python (498 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (560 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
   (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
@@ -413,6 +482,14 @@ What the suites cover:
   handling and its logs, and compares the catalog with `RemediationAction.java` and the V5 constraints;
   `tests/test_remediation_persistence.py` (10 tests) stores proposals and audit rows in a Testcontainers
   PostgreSQL with V1..V5 (atomic with the investigation, no duplicates on retry, append-only audit_logs);
+  `tests/test_remediation_executor.py` (43 tests) covers the simulated executor, its settings (an unknown
+  `REMEDIATION_EXECUTOR` stops startup), the event contract against the Java record, refusal rules, outages
+  (event pending, executor not called), the two-consumer run loop, and the static "no subprocess/Docker/
+  Kubernetes" check; `tests/test_remediation_execution_persistence.py` (14 tests) executes against a
+  Testcontainers PostgreSQL with V1..V6 (SUCCEEDED/FAILED with audit rows, duplicates run once, a stale
+  RUNNING row becomes FAILED "interrupted" without re-running, refused proposals are dead-lettered);
+  `tests/test_enqueue_approved.py` (5 tests) checks that the dry-run writes nothing, that `--apply` is
+  idempotent, and that the queued event is executed end to end;
   `tests/test_deepseek_provider.py` (29 tests) covers DeepSeek as the provider (model
   `deepseek/deepseek-flash`, `processor_version`, sanitizer, schema, retry limit, dead-letter,
   cooldown, fallback, and that the provider key reaches only the gateway);
@@ -446,8 +523,9 @@ The workflow uses a read-only token (`permissions: contents: read`, `persist-cre
 no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
 `LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
 throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
-`tests.test_remediation_persistence=10`, and the Java check `AiUsageIntegrationTest=7` and
-`RemediationIntegrationTest=12`. The
+`tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14` and
+`tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
+`RemediationIntegrationTest=12` and `RemediationExecutionIntegrationTest=6`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.
 

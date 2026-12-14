@@ -21,20 +21,29 @@ Incident API                    POST /api/v1/incidents
   -> GET investigation          GET /api/v1/incidents/{id}/investigation (core-api, read-only)
 
 invalid / unsupported events -> incident.created.dead-letter stream
+
+Approve                         POST /api/v1/remediations/{id}/approve (human decision)
+  -> PostgreSQL outbox          status APPROVED + audit row + outbox_events remediation.approved, one transaction
+  -> Redis Stream               OutboxPublisher -> XADD remediation.approved
+  -> Python worker              consumer group remediation-executors (same process, second thread)
+                                claim (RUNNING + EXECUTION_STARTED) -> SimulatedExecutor -> SUCCEEDED/FAILED + audit
+  -> GET execution              GET /api/v1/remediations/{id}/execution (core-api, read-only)
+
+refused / invalid events     -> remediation.approved.dead-letter stream
 ```
 
 | Component | Role |
 |-----------|------|
 | Spring Boot Core API | Accepts and serves incidents; writes domain events to the outbox; runs the outbox publisher; **reads** investigations |
 | PostgreSQL | System of record for incidents, the transactional outbox (`outbox_events`), and investigations (`investigations`). Schema managed by Flyway in core-api |
-| Redis Streams | Event transport. One stream per event type; currently only `incident.created` |
-| Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations` |
+| Redis Streams | Event transport. One stream per event type: `incident.created`, `remediation.approved` |
+| Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals with the **simulated** executor and is the only writer of `remediation_executions` |
 | LiteLLM gateway (optional) | OpenAI-compatible proxy in front of the DeepSeek and Gemini APIs (`ghcr.io/berriai/litellm`, profile `ai`). Holds `DEEPSEEK_API_KEY` and `GEMINI_API_KEY`; the worker authenticates with `LITELLM_MASTER_KEY` |
 
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
-profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V5, healthcheck
+profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V6, healthcheck
 `GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
 opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
 healthy (`depends_on … required: false`, so the `worker` profile alone does not need it).
@@ -49,8 +58,9 @@ healthy (`depends_on … required: false`, so the `worker` profile alone does no
   deliberately excluded**: no request touches Redis, and the outbox buffers events and retries while
   Redis is down. Hikari `connection-timeout` is 3 s, so with PostgreSQL down this answers 503 quickly
   instead of hanging for the 30 s default.
-- Worker (`python -m agent_worker.health`): Redis (ping + consumer group) **and** PostgreSQL (tables
-  `investigations` (V3), `remediation_proposals` and `audit_logs` (V5)) are both mandatory.
+- Worker (`python -m agent_worker.health`): Redis (ping + both consumer groups, `incident-investigators`
+  and `remediation-executors`) **and** PostgreSQL (tables `investigations` (V3), `remediation_proposals`
+  and `audit_logs` (V5), `remediation_executions` (V6)) are both mandatory.
 
 ## Domain
 
@@ -75,6 +85,8 @@ The worker investigates each new incident; the result is one investigation per i
   - `POST /api/v1/remediations/{id}/approve` and `/reject`, body `{"actor", "reason"}`: 200 with the
     proposal; 400 blank actor, or missing reason (reject, or approve of a HIGH-risk action); 404 unknown
     proposal; 409 not PROPOSED any more, expired, or (approve) no longer valid for the catalog.
+  - `GET /api/v1/remediations/{id}/execution` (read-only): 200 with the execution; 404 `Remediation
+    execution not found` while the worker has not stored one; 404 `Remediation proposal not found`.
 
 ## Data
 
@@ -159,6 +171,28 @@ everyone, so history cannot be rewritten through the application's database user
 **Ownership:** the worker inserts proposals and their `PROPOSED` audit rows; core-api only changes a
 proposal's status and appends the matching audit row. V1–V4 are unchanged.
 
+Since V6 the audit log also holds the execution actions (same entity, the proposal):
+`EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED` (actor
+`remediation-executor`) and `EXECUTION_ENQUEUED` (actor `enqueue-approved`).
+
+### Remediation executions (`remediation_executions`, Flyway V6)
+
+One row per executed proposal, written only by the worker's executor; core-api only reads it.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | UUID PK | Generated by the worker |
+| `proposal_id` | UUID NOT NULL | FK → `remediation_proposals(id)`; **UNIQUE**: a proposal is executed at most once |
+| `event_id` | UUID NOT NULL | eventId of the `remediation.approved` event that claimed it; **UNIQUE** |
+| `status` | VARCHAR(10) NOT NULL | `RUNNING`, `SUCCEEDED`, `FAILED` (CHECK) |
+| `executor` | VARCHAR(50) NOT NULL | Executor version, e.g. `simulated-v1` |
+| `result` | JSONB NULL | Executor output, an object; only for `SUCCEEDED`, which requires it (CHECK) |
+| `error` | TEXT NULL | Set exactly for `FAILED`, 1–2000 chars (CHECK) |
+| `started_at`, `finished_at` | TIMESTAMPTZ | `finished_at` NULL exactly while `RUNNING` (CHECK), never before `started_at` |
+| `created_at`, `updated_at` | TIMESTAMPTZ NOT NULL | Default `now()` |
+
+V1–V5 are unchanged.
+
 ## Event publishing (transactional outbox)
 
 ### Write path: one transaction
@@ -177,7 +211,8 @@ A scheduled publisher in the Core API (default: every 1 s, up to 100 rows per ru
 
 1. Locks the oldest unpublished outbox rows (`published_at IS NULL`, ordered by occurrence) with
    `FOR UPDATE SKIP LOCKED`, so several API instances can run the publisher concurrently.
-2. Appends each event to the Redis Stream named after its event type: `XADD incident.created`.
+2. Appends each event to the Redis Stream named after its event type: `XADD incident.created`,
+   `XADD remediation.approved`.
 3. Marks the row published (`published_at`, `stream_message_id`) **only after Redis acknowledged the
    write** by returning the stream entry ID.
 
@@ -216,14 +251,20 @@ Event envelope:
 | Field | Type | Description |
 |-------|------|-------------|
 | `eventId` | UUID string | Unique event ID; the de-duplication key. Equals `outbox_events.id` |
-| `eventType` | string | Event type; also the Redis stream key. Currently `incident.created` |
+| `eventType` | string | Event type; also the Redis stream key: `incident.created` or `remediation.approved` |
 | `occurredAt` | ISO-8601 UTC timestamp | When the event occurred (the incident's creation time, microsecond precision) |
-| `aggregateType` | string | Type of the entity the event is about. Currently `incident` |
-| `aggregateId` | UUID string | ID of that entity (the incident ID) |
+| `aggregateType` | string | Type of the entity the event is about: `incident` or `remediation_proposal` |
+| `aggregateId` | UUID string | ID of that entity (the incident or proposal ID) |
 | `payload` | JSON object | Event-specific data |
 
 `incident.created` payload: `incidentId`, `source`, `serviceName`, `severity`, `title`, `status`,
 `createdAt`, `rawPayload`.
+
+`remediation.approved` payload (written in the approval's transaction; `occurredAt` = `approvedAt` =
+the proposal's `decided_at`): `proposalId` (= `aggregateId`), `incidentId`, `actionType`, `parameters`,
+`riskLevel`, `approvedBy`, `approvedAt`. The eventId is the envelope's. Java record:
+`RemediationEvents.RemediationApprovedPayload`; the worker test compares its field names with the Python
+model. Reject and expiry publish nothing.
 
 Example:
 
@@ -541,7 +582,8 @@ the AI cooldown, for the placeholder, or for an answer given by the fallback.
 
 ### Remediation proposals and human approval
 
-Task 005a adds proposals and decisions only. **Nothing is executed**; approval just records the decision.
+Task 005a added proposals and decisions. Approval records the decision and, since Task 005b, queues a
+`remediation.approved` event for the simulated executor (see "Remediation execution (simulated)").
 
 **Catalog (allowlist).** `RESTART_SERVICE` (MEDIUM), `SCALE_UP` (MEDIUM; `replicas` 1..10),
 `ROLLBACK_DEPLOYMENT` (HIGH), `CLEAR_CACHE` (LOW), `NOTIFY_ONCALL` (LOW). Every action requires
@@ -577,8 +619,65 @@ Expiry uses the database clock (`now()`) for both `created_at`/`expires_at` and 
 a PROPOSED row past `expires_at` as `EXPIRED` without writing; there is no background job yet.
 
 **No authentication (demo stage only).** `actor` comes from the request body and is trusted as-is, so
-anyone who can reach the API can decide as anyone. Authentication, authorization (who may approve which
-risk) and a server-side actor are required before any action is executed.
+anyone who can reach the API can decide as anyone. That is acceptable only because the executor is
+simulated. Authentication, authorization (who may approve which risk) and a server-side actor are
+required before any real executor exists.
+
+### Remediation execution (simulated)
+
+Task 005b executes APPROVED proposals with a **simulated** executor. No code touches real infrastructure:
+no subprocess, no Docker or Kubernetes SDK, no HTTP call to an external system. A static worker test
+enforces it.
+
+**Approval → event.** `RemediationService.approve` writes, in one transaction, the conditional status
+UPDATE, the `APPROVED` audit row and the `remediation.approved` outbox row. Only the request that wins
+the conditional UPDATE reaches the outbox, so of two concurrent approvals exactly one event exists.
+`OutboxPublisher` is unchanged: the stream key is the event type, so the event goes to its own stream
+and `incident.created` is untouched.
+
+**Consumer.** The worker runs a second loop (own thread, own Redis client and PostgreSQL pool) on
+`remediation.approved`, consumer group `remediation-executors`, dead-letter stream
+`remediation.approved.dead-letter`. It shares the run loop of the incident consumer
+(`ReconnectingConsumer`): readiness gate, capped exponential backoff on Redis/PostgreSQL outages,
+`XAUTOCLAIM` of stale pending entries. If either loop ends, the process stops and Compose restarts it.
+
+**Exactly once per proposal, never re-run:**
+
+1. Invalid envelope/payload: dead-letter + `XACK`, nothing else.
+2. Redis lock per proposal (`SET NX PX LOCK_TTL_MS`) for the whole claim → execute → finish sequence.
+3. One transaction with `SELECT ... FOR UPDATE` on the proposal:
+   - an execution exists and is `SUCCEEDED`/`FAILED`: duplicate, `XACK`;
+   - an execution exists and is `RUNNING`: an earlier worker died after its claim. It becomes `FAILED`
+     with `interrupted; manual review required` plus audit `EXECUTION_FAILED`, then `XACK`. The action
+     is **not** run again, because whether it ran is unknown;
+   - the proposal is missing, not `APPROVED`, has parameters or a risk outside the catalog
+     (`targetService` = the incident's `serviceName`), or does not match the event: audit
+     `EXECUTION_REFUSED`, then dead-letter + `XACK`. No execution;
+   - otherwise INSERT the `RUNNING` row (`UNIQUE(proposal_id)`) plus audit `EXECUTION_STARTED`, and
+     commit. **The claim is durable before the executor runs.**
+4. Run the executor. Any exception is a `FAILED` execution (never a retry).
+5. `RUNNING` → `SUCCEEDED`/`FAILED` plus audit `EXECUTION_SUCCEEDED`/`EXECUTION_FAILED` in one
+   transaction (`WHERE status = 'RUNNING'`), then `XACK`.
+
+Redis/PostgreSQL down before step 3 commits: the entry stays pending, the executor is not called, and the
+run loop retries. Down after step 4: the redelivery finds the `RUNNING` row and closes it as interrupted,
+so the result of that run is lost to manual review rather than repeated. This is acceptable for a
+simulated executor; a real one would need an idempotency key per action at the target system.
+
+**Executor.** `RemediationExecutor` protocol (`name`, `execute(request) -> result`); the only
+implementation is `SimulatedExecutor` (`simulated-v1`), deterministic per action (for example
+`ROLLBACK_DEPLOYMENT` → `{"rolledBackTo": "previous"}`). `REMEDIATION_EXECUTOR=simulated` is the only
+valid value; anything else stops the worker at startup (exit 2). `SIMULATED_EXECUTOR_FAIL_ACTIONS` lists
+actions that fail on purpose (demo of `FAILED`).
+
+**Queueing old approvals.** `python -m agent_worker.enqueue_approved` (dry-run by default; `--apply`)
+writes the same `remediation.approved` envelope to `outbox_events` (never straight to Redis) for APPROVED
+proposals with neither an execution nor an event. It also writes an `EXECUTION_ENQUEUED` audit row by
+`enqueue-approved`. The eventId is UUID5 of the proposal id, and each proposal is re-checked under its row
+lock, so re-runs queue nothing twice. It lives in the worker: it is an operator command like `backfill`,
+and an HTTP endpoint for it in core-api would be unauthenticated. The cost is a second writer of the
+envelope, pinned by a field-name test against the Java record and an end-to-end test (queued row →
+published like `OutboxPublisher` → executed).
 
 ## Roadmap
 
@@ -593,9 +692,11 @@ risk) and a server-side actor are required before any action is executed.
   `python -m agent_worker.backfill --apply` (dry-run first). Done for the local development database on
   2026-12-08 (8 incidents). The tool is idempotent, so running it again is harmless.
 
-- Remediation: authentication and authorization for decisions, then (task 005b+) executing approved
-  actions, with their own audit rows. A periodic job could mark expired proposals; today that happens
-  lazily on the next decision attempt.
+- Remediation: authentication and authorization for decisions before any real executor; a real executor
+  would need per-action idempotency keys at the target and a review flow for `interrupted` executions.
+  Databases with approvals from before Task 005b need one `python -m agent_worker.enqueue_approved
+  --apply` (dry-run first). A periodic job could mark expired proposals; today that happens lazily on the
+  next decision attempt.
 
 ### Deferred
 

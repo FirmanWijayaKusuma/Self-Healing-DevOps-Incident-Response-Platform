@@ -81,29 +81,22 @@ class DependencyUnavailableError(RuntimeError):
 RedisUnavailableError = DependencyUnavailableError
 
 
-class StreamConsumer:
-    def __init__(
-        self,
-        client: redis.Redis,
-        settings: Settings,
-        processor: InvestigationProcessor,
-        repository: InvestigationRepository,
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-    ) -> None:
-        self._redis = client
-        self._settings = settings
-        self._processor = processor
-        self._repository = repository
-        self._clock = clock
-        self._ready = False
+class ReconnectingConsumer:
+    """Run loop shared by the stream consumers: readiness gate, then polling; Redis/PostgreSQL outages are
+    retried with capped exponential backoff and give up after `reconnect_max_attempts` consecutive failures.
 
-    def lock_key(self, event_id: str) -> str:
-        return f"{self._settings.key_prefix}:lock:{event_id}"
+    Subclasses set `_redis`, `_settings` (stream_key, consumer_group, consumer_name, reconnect_*) and implement
+    `check_ready()` and `poll_once()`."""
 
-    def attempts_key(self, entry_id: str) -> str:
-        return f"{self._settings.key_prefix}:attempts:{self._settings.stream_key}:{entry_id}"
+    _redis: redis.Redis
+    _settings: Settings
+    _ready: bool = False
 
-    # ---- lifecycle --------------------------------------------------------------------------
+    def check_ready(self) -> None:
+        raise NotImplementedError
+
+    def poll_once(self) -> list:
+        raise NotImplementedError
 
     def ensure_group(self) -> None:
         """Creates the consumer group (and stream) if missing. Starts at 0 so earlier events are consumed."""
@@ -114,12 +107,6 @@ class StreamConsumer:
         except redis.ResponseError as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
-
-    def check_ready(self) -> None:
-        """Readiness: Redis reachable + consumer group present, PostgreSQL reachable + migrated."""
-        self._redis.ping()
-        self.ensure_group()
-        self._repository.check_ready()
 
     def run(self, stop: threading.Event) -> None:
         """Polls until `stop` is set. Redis/PostgreSQL outages are retried with capped exponential backoff."""
@@ -159,6 +146,37 @@ class StreamConsumer:
     def backoff_delay(self, attempt: int) -> float:
         s = self._settings
         return min(s.reconnect_initial_delay_s * 2 ** (attempt - 1), s.reconnect_max_delay_s)
+
+
+class StreamConsumer(ReconnectingConsumer):
+    def __init__(
+        self,
+        client: redis.Redis,
+        settings: Settings,
+        processor: InvestigationProcessor,
+        repository: InvestigationRepository,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._redis = client
+        self._settings = settings
+        self._processor = processor
+        self._repository = repository
+        self._clock = clock
+        self._ready = False
+
+    def lock_key(self, event_id: str) -> str:
+        return f"{self._settings.key_prefix}:lock:{event_id}"
+
+    def attempts_key(self, entry_id: str) -> str:
+        return f"{self._settings.key_prefix}:attempts:{self._settings.stream_key}:{entry_id}"
+
+    # ---- lifecycle --------------------------------------------------------------------------
+
+    def check_ready(self) -> None:
+        """Readiness: Redis reachable + consumer group present, PostgreSQL reachable + migrated."""
+        self._redis.ping()
+        self.ensure_group()
+        self._repository.check_ready()
 
     # ---- polling ----------------------------------------------------------------------------
 

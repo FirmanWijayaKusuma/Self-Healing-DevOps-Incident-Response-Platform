@@ -290,6 +290,8 @@ class RemediationIntegrationTest {
             List<Map<String, Object>> audit = auditRows(id);
             assertThat(audit).hasSize(1);
             assertThat(audit.get(0)).containsEntry("action", "APPROVED").containsEntry("actor", winner);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id = ?",
+                    Integer.class, id)).isEqualTo(1);  // only the winning approval queues remediation.approved
         } finally {
             executor.shutdownNow();
         }

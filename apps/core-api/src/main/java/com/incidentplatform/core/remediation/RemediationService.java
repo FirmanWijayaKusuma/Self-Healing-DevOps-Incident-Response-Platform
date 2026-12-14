@@ -3,6 +3,7 @@ package com.incidentplatform.core.remediation;
 import com.incidentplatform.core.incident.Incident;
 import com.incidentplatform.core.incident.IncidentNotFoundException;
 import com.incidentplatform.core.incident.IncidentRepository;
+import com.incidentplatform.core.outbox.OutboxEventRecorder;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,11 +12,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Human decisions on remediation proposals. Nothing is executed: approving only records the decision.
+ * Human decisions on remediation proposals. core-api never executes an action itself.
  *
- * <p>A decision and its audit_logs row are written in one transaction. The transaction is kept (not rolled
- * back) when the decision is refused with 409, so a proposal found expired is marked EXPIRED, with its own
- * audit row, even though the request fails.
+ * <p>A decision and its audit_logs row are written in one transaction. An approval also writes the
+ * {@code remediation.approved} outbox event in that same transaction; the outbox publisher sends it to the
+ * Redis stream {@code remediation.approved}, where the worker's (simulated) executor picks it up. Reject and
+ * expiry write no event. The transaction is kept (not rolled back) when the decision is refused with 409, so a
+ * proposal found expired is marked EXPIRED, with its own audit row, even though the request fails.
  */
 @Service
 public class RemediationService {
@@ -25,10 +28,23 @@ public class RemediationService {
 
     private final RemediationRepository proposals;
     private final IncidentRepository incidents;
+    private final OutboxEventRecorder outbox;
 
-    public RemediationService(RemediationRepository proposals, IncidentRepository incidents) {
+    public RemediationService(RemediationRepository proposals, IncidentRepository incidents,
+            OutboxEventRecorder outbox) {
         this.proposals = proposals;
         this.incidents = incidents;
+        this.outbox = outbox;
+    }
+
+    /** 404 when the proposal does not exist, or exists without an execution. */
+    @Transactional(readOnly = true)
+    public RemediationExecution execution(UUID proposalId) {
+        if (proposals.findById(proposalId).isEmpty()) {
+            throw new RemediationProposalNotFoundException(proposalId);
+        }
+        return proposals.findExecution(proposalId)
+                .orElseThrow(() -> new RemediationExecutionNotFoundException(proposalId));
     }
 
     @Transactional(readOnly = true)
@@ -84,7 +100,12 @@ public class RemediationService {
             details.put("previousStatus", ProposalStatus.PROPOSED.name());
             details.put("reason", reason);
             proposals.appendAudit(proposal.incidentId(), ENTITY_TYPE, id, decision.name(), actor, details);
-            return proposals.findById(id).orElseThrow();
+            RemediationProposal decided = proposals.findById(id).orElseThrow();
+            if (decision == ProposalStatus.APPROVED) {
+                // Same transaction: the approval, its audit row and the event commit or roll back together.
+                outbox.record(RemediationEvents.approved(decided));
+            }
+            return decided;
         }
 
         // Not PROPOSED any more, or expired: re-read the committed state to tell which.

@@ -134,6 +134,38 @@ class RemediationControllerTest {
     }
 
     @Test
+    void returnsTheExecutionOfAProposal() throws Exception {
+        Instant started = Instant.parse("2026-12-11T10:05:00Z");
+        UUID executionId = UUID.randomUUID();
+        when(service.execution(ID)).thenReturn(new RemediationExecution(executionId, ID, UUID.randomUUID(),
+                "FAILED", "simulated-v1", null, "simulated failure for SCALE_UP", started, started.plusSeconds(1),
+                started, started.plusSeconds(1)));
+
+        mockMvc.perform(get("/api/v1/remediations/{id}/execution", ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(executionId.toString()))
+                .andExpect(jsonPath("$.proposalId").value(ID.toString()))
+                .andExpect(jsonPath("$.status").value("FAILED"))
+                .andExpect(jsonPath("$.executor").value("simulated-v1"))
+                .andExpect(jsonPath("$.result").isEmpty())
+                .andExpect(jsonPath("$.error").value("simulated failure for SCALE_UP"))
+                .andExpect(jsonPath("$.finishedAt").value("2026-12-11T10:05:01Z"));
+    }
+
+    @Test
+    void missingExecutionOrProposalIs404() throws Exception {
+        when(service.execution(ID)).thenThrow(new RemediationExecutionNotFoundException(ID));
+        mockMvc.perform(get("/api/v1/remediations/{id}/execution", ID))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.title").value("Remediation execution not found"));
+
+        when(service.execution(INCIDENT)).thenThrow(new RemediationProposalNotFoundException(INCIDENT));
+        mockMvc.perform(get("/api/v1/remediations/{id}/execution", INCIDENT))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.title").value("Remediation proposal not found"));
+    }
+
+    @Test
     void malformedIdIs400() throws Exception {
         mockMvc.perform(post("/api/v1/remediations/not-a-uuid/approve").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"actor\":\"alice\"}"))

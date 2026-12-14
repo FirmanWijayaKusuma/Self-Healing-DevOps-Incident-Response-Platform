@@ -11,6 +11,8 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 INCIDENT_CREATED = "incident.created"
+REMEDIATION_APPROVED = "remediation.approved"
+REMEDIATION_AGGREGATE = "remediation_proposal"
 
 
 class InvalidEventError(ValueError):
@@ -96,6 +98,39 @@ def to_incident_created(envelope: EventEnvelope) -> IncidentCreatedEvent:
     if payload.incident_id != envelope.aggregate_id:
         raise InvalidEventError("payload incidentId does not match envelope aggregateId")
     return IncidentCreatedEvent(envelope=envelope, payload=payload)
+
+
+class RemediationApprovedPayload(_Contract):
+    """Mirror of core-api's RemediationEvents.RemediationApprovedPayload (field names checked by a test)."""
+
+    proposal_id: UUID = Field(alias="proposalId")
+    incident_id: UUID = Field(alias="incidentId")
+    action_type: str = Field(alias="actionType", min_length=1)
+    parameters: dict[str, Any]
+    risk_level: str = Field(alias="riskLevel", min_length=1)
+    approved_by: str = Field(alias="approvedBy", min_length=1)
+    approved_at: AwareDatetime = Field(alias="approvedAt")
+
+
+class RemediationApprovedEvent(_Contract):
+    envelope: EventEnvelope
+    payload: RemediationApprovedPayload
+
+
+def to_remediation_approved(envelope: EventEnvelope) -> RemediationApprovedEvent:
+    """Validates a remediation.approved envelope. The proposal itself is re-checked against PostgreSQL later."""
+    if envelope.event_type != REMEDIATION_APPROVED:
+        raise UnsupportedEventTypeError(f"unsupported event type '{envelope.event_type}'")
+    if envelope.aggregate_type != REMEDIATION_AGGREGATE:
+        raise InvalidEventError(f"remediation.approved must have aggregateType '{REMEDIATION_AGGREGATE}', got "
+                                f"'{envelope.aggregate_type}'")
+    try:
+        payload = RemediationApprovedPayload.model_validate(envelope.payload)
+    except ValidationError as exc:
+        raise InvalidEventError(f"invalid remediation.approved payload: {_summarize(exc)}") from exc
+    if payload.proposal_id != envelope.aggregate_id:
+        raise InvalidEventError("payload proposalId does not match envelope aggregateId")
+    return RemediationApprovedEvent(envelope=envelope, payload=payload)
 
 
 def _summarize(exc: ValidationError) -> str:
