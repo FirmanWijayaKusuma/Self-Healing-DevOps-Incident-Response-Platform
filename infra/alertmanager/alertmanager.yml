@@ -1,0 +1,20 @@
+# Alertmanager for the self-healing demo (Compose profile "demo"): every alert goes to core-api's webhook, which
+# turns firing alerts into incidents (one per episode) and marks resolved ones. The INGEST token is read from a
+# file at each notification, never written in this config: see infra/secrets/README.md.
+route:
+  receiver: core-api
+  group_by: ["alertname", "service"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  - name: core-api
+    webhook_configs:
+      - url: http://core-api:8080/api/v1/alerts/alertmanager
+        send_resolved: true
+        max_alerts: 100        # core-api refuses more than 100 alerts per request
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/ingest-token

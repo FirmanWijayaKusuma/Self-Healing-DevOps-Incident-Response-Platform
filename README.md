@@ -17,14 +17,19 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V8 in src/main/resources/db/migration)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V9 in src/main/resources/db/migration)
 apps/ai-agent-worker/     Python Redis Streams consumers: investigations and simulated remediation execution (see its README)
 apps/dashboard/           Web dashboard: React + Vite + TypeScript, served by nginx (see "Dashboard")
+apps/checkout-demo/       Fake checkout service with metrics and chaos switches: the demo alert source (see its README)
 infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
-                          LiteLLM gateway under profile "ai"; core-api + dashboard under profile "ui"
+                          LiteLLM gateway under profile "ai"; core-api + dashboard under profile "ui";
+                          core-api + checkout-demo + Prometheus + Alertmanager under profile "demo"
+infra/prometheus/         Prometheus config, alert rules (rules/) and their promtool unit tests (tests/)
+infra/alertmanager/       Alertmanager config: one webhook receiver, core-api
+infra/secrets/            Local secret files, git-ignored except its README (the Alertmanager INGEST token)
 infra/litellm/config.yaml LiteLLM gateway config (routes gemini/*; secrets come from the environment)
 infra/.env.example        Environment variables shared by Compose and core-api (placeholders only, no secrets)
-.github/workflows/ci.yml  CI: Compose validation, Java tests, Python tests, dashboard checks (see "CI")
+.github/workflows/ci.yml  CI: Compose validation, Java and Python tests, dashboard and Prometheus/Alertmanager checks (see "CI")
 ```
 
 ## Prerequisites
@@ -44,7 +49,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V8, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V9, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -201,6 +206,91 @@ npm run lint && npm run typecheck && npm test && npm run build
 The npm scripts call each tool with `node node_modules/<tool>/...` instead of the `node_modules/.bin`
 shims. On Windows, npm runs scripts through `cmd.exe`, and the shims break on a project path that
 contains `&` (like this repository's folder name).
+
+### Demo: self-healing loop (Prometheus + Alertmanager → core-api)
+
+A real alert source for the platform (Task 008). `checkout-demo` is a fake checkout service with metrics and
+chaos switches. Prometheus scrapes it every 5 s and evaluates three rules every 15 s. Alertmanager sends the alerts
+to core-api's webhook with an INGEST token. core-api turns each **alert episode** (fingerprint + `startsAt`) into
+one incident, through the same path as `POST /api/v1/incidents`. From there the usual flow runs: AI investigation,
+proposals, approval in the dashboard and the **simulated** execution. Nothing touches checkout-demo itself; real
+execution is a later task.
+
+```text
+checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --webhook + INGEST token-->
+  core-api POST /api/v1/alerts/alertmanager --> incident + incident.created --> worker --> dashboard
+```
+
+| Alert | Condition | Severity → incident |
+|-------|-----------|---------------------|
+| `CheckoutDemoHighErrorRate` | more than 20 % of checkouts fail over 1 minute, for 1 minute | `critical` → CRITICAL |
+| `CheckoutDemoHighLatency` | p95 checkout latency above 1 s over 1 minute, for 1 minute | `warning` → MEDIUM |
+| `CheckoutDemoDown` | Prometheus cannot scrape checkout-demo (`up == 0`) for 30 s | `critical` → CRITICAL |
+
+1. **Start the databases and create the token file.** The file comes first: Docker Desktop turns a missing
+   bind-mount file into an empty directory. Follow [infra/secrets/README.md](infra/secrets/README.md). In short
+   (PowerShell, nothing is printed):
+
+   ```powershell
+   docker compose -f infra/docker-compose.yml up -d --wait
+   $t = (docker compose -f infra/docker-compose.yml --profile demo run --rm core-api create-token --user alertmanager --name alertmanager --expires-days 90 2>$null)[0]
+   Set-Content -NoNewline -Path infra/secrets/alertmanager-ingest-token -Value $t
+   Remove-Variable t
+   ```
+
+   The user `alertmanager` keeps its role. If it does not exist yet, add `--role INGEST`.
+
+2. **Start the stack.** `demo` brings core-api, checkout-demo, Prometheus and Alertmanager; `worker` the AI
+   investigation and execution; `ui` the dashboard. Add `--profile ai` for DeepSeek or Gemini through LiteLLM:
+
+   ```sh
+   docker compose -f infra/docker-compose.yml --profile worker --profile ui --profile demo up -d --build --wait
+   ```
+
+   Every port is on 127.0.0.1: checkout-demo 8090, Prometheus 9090, Alertmanager 9093, dashboard 3000
+   (`CHECKOUT_DEMO_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `DASHBOARD_PORT`).
+
+3. **Cause a problem.** Make 30 % of the checkouts fail (the built-in traffic runs 5 checkouts per second):
+
+   ```powershell
+   Invoke-RestMethod -Method Post http://127.0.0.1:8090/chaos/errors -ContentType 'application/json' -Body '{"rate": 0.3}'
+   ```
+
+   ```sh
+   curl -X POST 127.0.0.1:8090/chaos/errors -H 'Content-Type: application/json' -d '{"rate": 0.3}'
+   ```
+
+   Other switches: `/chaos/latency` `{"ms": 1500}` (→ `CheckoutDemoHighLatency`) and `/chaos/unhealthy`
+   `{"enabled": true}` (`/healthz` answers 503). For `CheckoutDemoDown`, stop the target:
+   `docker compose -f infra/docker-compose.yml --profile demo stop checkout-demo`. Current switches:
+   `GET http://127.0.0.1:8090/chaos`.
+
+4. **Watch the alert.**
+   - http://127.0.0.1:9090/alerts: Prometheus shows the alert *pending*, then *firing* after about 1–1.5 min.
+   - http://127.0.0.1:9093: Alertmanager holds the group for `group_wait` (10 s), then sends it.
+   - core-api logs one line per webhook with the counts:
+     `docker compose -f infra/docker-compose.yml --profile demo logs core-api | Select-String Alertmanager`.
+
+5. **See the incident** in the dashboard (http://127.0.0.1:3000; sign in with a VIEWER, APPROVER or ADMIN token,
+   not the INGEST one).
+   - The incident has source `alertmanager`, service `checkout-demo`, severity CRITICAL and the alert's summary as
+     title. Its detail page shows the line "Alert CheckoutDemoHighErrorRate: FIRING".
+   - The worker investigates it and proposes actions; approving one runs the simulated executor.
+   - Alertmanager repeats the notification every `group_interval` (30 s) while the alert fires. core-api only
+     updates `last_seen_at` and creates **no** second incident.
+
+6. **Recover.** Reset the switches with `POST http://127.0.0.1:8090/chaos/reset`, or restart the container: the
+   chaos state lives only in memory.
+   - About one to two minutes later the alert resolves.
+   - core-api marks the episode RESOLVED, with `resolvedAt` = the alert's `endsAt`, and writes one `ALERT_RESOLVED`
+     audit row with the token's user as actor.
+   - The detail page then shows "RESOLVED" and the audit timeline shows the row.
+   - The incident itself stays open: resolving it is a human or later-task decision.
+   - A new failure later is a new episode (new `startsAt`), so it creates a new incident.
+
+Stop the demo with `docker compose -f infra/docker-compose.yml --profile worker --profile ui --profile demo down`.
+This keeps the volumes, including Prometheus' 2 days of data. If no incident appears while Alertmanager shows the
+alert, check the token: see the symptom table in [infra/secrets/README.md](infra/secrets/README.md).
 
 ### AI processing with DeepSeek or Gemini (opt-in)
 
@@ -425,15 +515,16 @@ Every endpoint except the health ones needs `Authorization: Bearer <token>`: 401
 | GET    | `/actuator/health/readiness` | public | Ready to serve: PostgreSQL + app state. **Redis is not required** (Compose healthcheck) |
 | GET    | `/api/v1/me`               | every role (INGEST too) | `{"username", "role"}` of the token's user |
 | POST   | `/api/v1/incidents`        | INGEST, ADMIN | 201 + `Location`; 400 problem+json on invalid input   |
+| POST   | `/api/v1/alerts/alertmanager` | INGEST, ADMIN | Alertmanager webhook (payload version 4). Per alert: `firing` with a new episode (fingerprint + `startsAt`) → incident (same path as `POST /incidents`; `serviceName` = label `service`, severity from label `severity`: critical→CRITICAL, high→HIGH, warning→MEDIUM, info→LOW, else MEDIUM; title = annotation `summary`, else `alertname`); a known episode → only `last_seen_at`; `resolved` → episode RESOLVED + audit row `ALERT_RESOLVED`. 200 `{"created", "deduplicated", "resolved", "ignored", "skipped", "incidentIds", "skippedAlerts": [{"index", "reason"}]}`. An alert without label `service` or otherwise malformed is skipped, the rest of the batch still runs. 400 `Invalid alert payload` (not JSON, `version` ≠ "4", `alerts` not an array, more than 100 alerts); 413 for a body over 256 KB |
 | GET    | `/api/v1/incidents?limit=&cursor=&severity=&serviceName=&investigationStatus=` | VIEWER, APPROVER, ADMIN | Newest first: `{"items": [...], "nextCursor"}`. Keyset pagination on `(createdAt, id)`: pass `nextCursor` back as `cursor` (opaque; null on the last page). `limit` 1..100 (default 20); filters `severity`, `serviceName` (exact) and `investigationStatus` (`COMPLETED`, `FAILED`, `PENDING` = no investigation yet). Each item: `id`, `source`, `serviceName`, `severity`, `title`, `createdAt`, `investigation` (`status`, `priority`, `category`, `processorVersion`, or null) and `pendingProposals` (PROPOSED and not expired). 400 `Invalid query` for a bad parameter or cursor |
-| GET    | `/api/v1/incidents/{id}`   | VIEWER, APPROVER, ADMIN | 200, or 404 problem+json when missing                 |
+| GET    | `/api/v1/incidents/{id}`   | VIEWER, APPROVER, ADMIN | 200, or 404 problem+json when missing. `alert` is null, or for an incident from Alertmanager `{"status": "FIRING"\|"RESOLVED", "alertname", "fingerprint", "startsAt", "lastSeenAt", "resolvedAt"}` |
 | GET    | `/api/v1/incidents/{id}/investigation` | VIEWER, APPROVER, ADMIN | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
 | GET    | `/api/v1/ai-usage/summary?from=&to=` | VIEWER, APPROVER, ADMIN | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
 | GET    | `/api/v1/incidents/{id}/remediations` | VIEWER, APPROVER, ADMIN | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
 | POST   | `/api/v1/remediations/{id}/approve` | APPROVER, ADMIN | Optional body `{"reason"}`; actor = the token's user. 200; 400 missing `reason` for HIGH risk, or `actor` in the body; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
 | POST   | `/api/v1/remediations/{id}/reject` | APPROVER, ADMIN | Body `{"reason"}` (required); actor = the token's user. 200; 400; 404; 409 already decided / expired |
 | GET    | `/api/v1/remediations/{id}/execution` | VIEWER, APPROVER, ADMIN | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
-| GET    | `/api/v1/incidents/{id}/audit-log` | VIEWER, APPROVER, ADMIN | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`) in insertion order; 404 `Incident not found` |
+| GET    | `/api/v1/incidents/{id}/audit-log` | VIEWER, APPROVER, ADMIN | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`, `ALERT_RESOLVED`) in insertion order; 404 `Incident not found` |
 
 ```sh
 curl -X POST localhost:8080/api/v1/incidents -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
@@ -583,20 +674,32 @@ python -m venv .venv && .venv/Scripts/activate     # Linux/macOS: source .venv/b
 python -m pip install -e ".[dev]"
 python -m pytest
 
+# checkout-demo (Python 3.12+)
+cd apps/checkout-demo
+python -m venv .venv && .venv/Scripts/activate     # Linux/macOS: source .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest
+
 # Dashboard (Node.js 22.13+ / 24+)
 cd apps/dashboard
 npm ci && npm run lint && npm run typecheck && npm test && npm run build
 
+# Prometheus rules and Alertmanager config, with the tools of the pinned images (Git Bash: prefix MSYS_NO_PATHCONV=1)
+docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" --entrypoint /bin/promtool prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
+docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" -w /etc/prometheus/tests --entrypoint /bin/promtool prom/prometheus:v3.17.0 test rules checkout-demo-test.yml
+printf dummy > /tmp/dummy-token   # a dummy, never a real token
+docker run --rm -v "$PWD/infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" -v /tmp/dummy-token:/etc/alertmanager/secrets/ingest-token:ro --entrypoint /bin/amtool prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
 # Compose files
 docker compose -f infra/docker-compose.yml config -q
 docker compose -f infra/docker-compose.yml --profile worker config -q
-docker compose -f infra/docker-compose.yml --profile worker --profile ai --profile ui config -q
+docker compose -f infra/docker-compose.yml --profile worker --profile ai --profile ui --profile demo config -q
 docker compose -f infra/docker-compose.yml --profile ui build dashboard
 ```
 
 What the suites cover:
 
-- **Java (219 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
+- **Java (253 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
   authenticator), plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
@@ -606,10 +709,14 @@ What the suites cover:
   approve writes one `remediation.approved` outbox event, reject/expiry write none, publishing to its own
   stream leaves `incident.created` alone, V6 schema, the execution endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP),
-  `IncidentListIntegrationTest` (17 tests: keyset pages with tied timestamps and inserts between pages
+  `AlertmanagerWebhookIntegrationTest` (12 tests: a body captured from Alertmanager v0.35.1, an incident through the normal incident path with one
+  `incident.created` outbox event, a repeated notification deduplicated, a new `startsAt` as a new episode,
+  resolution with one `ALERT_RESOLVED` audit row and repeats ignored, resolved without a receipt ignored, a mixed
+  batch with skipped alerts, 400 and 413 limits, concurrent webhooks for one alert creating one incident, and a
+  deterministic lost claim that rolls back its incident), `IncidentListIntegrationTest` (17 tests: keyset pages with tied timestamps and inserts between pages
   have no duplicates or gaps, filters, the investigation headline, `pendingProposals` without expired or
   decided proposals, 400 for every invalid parameter or a tampered cursor),
-  `SecurityIntegrationTest` (62 tests: the full role × endpoint matrix, `GET /api/v1/me` for every role with 200/201/403, the same 401 for
+  `SecurityIntegrationTest` (67 tests: the full role × endpoint matrix incl. the Alertmanager webhook, `GET /api/v1/me` for every role with 200/201/403, the same 401 for
   missing, unknown, revoked and expired tokens and inactive users, public probes, health components for
   ADMIN only, the token user as decision actor, `actor` in the body refused, `last_used_at` at most once
   per minute), `TokenCliIntegrationTest` (5 tests: the token is printed once and only its hash is stored,
@@ -645,11 +752,17 @@ What the suites cover:
   fake clock; an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
   `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
-- **Dashboard (25 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
+- **checkout-demo (46 tests)**: every chaos switch, the 400 limits (out of range, wrong JSON types, NaN,
+  extra fields, broken JSON; no input echoed), reset, state in memory only, the metric series and histogram
+  buckets, the traffic generator and its in-flight bound, with a fake clock (no real waiting).
+- **Prometheus rules**: `infra/prometheus/tests/checkout-demo-test.yml` (promtool): 30 % errors fire
+  `CheckoutDemoHighErrorRate` after `for: 1m`, 5 % and no traffic never do; p95 latency and `up == 0`.
+- **Dashboard (27 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
   fail the test): login success and failure, a 401 clears the token and returns to login, the token never
   reaches the URL, `localStorage`, request URLs, the page or the console, no approve/reject for VIEWER, the
   reason rules (reject, HIGH approve), clear 400/403/409 messages, execution polling, "Load more" with
-  `nextCursor`, HTML from the API shown as text, auto-refresh only while visible, the AI cost windows.
+  `nextCursor`, HTML from the API shown as text, auto-refresh only while visible, the AI cost windows, the alert
+  line of an incident from Alertmanager.
 
 Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
 the run is then incomplete). CI does not allow that; see below.
@@ -657,13 +770,15 @@ the run is then incomplete). CI does not allow that; see below.
 ## CI
 
 `.github/workflows/ci.yml` runs on pushes to `main`/`master`, on pull requests, and manually
-(`workflow_dispatch`), on GitHub-hosted `ubuntu-24.04` runners (Docker included). Four parallel jobs:
+(`workflow_dispatch`), on GitHub-hosted `ubuntu-24.04` runners (Docker included). Six parallel jobs:
 
 | Job | Steps |
 |-----|-------|
-| `compose` | `docker compose ... config -q` for the default, `worker`, `worker` + `ai` and all profiles (with `ui`); checks that the default profile is still only `postgres redis`, that `ui` is `core-api dashboard postgres redis` and that the dashboard port is bound to 127.0.0.1 |
+| `compose` | `docker compose ... config -q` for the default, `worker`, `worker` + `ai`, `+ ui` and all four profiles; checks that the default profile is still only `postgres redis`, that `ui` is `core-api dashboard postgres redis`, that `demo` is `alertmanager checkout-demo core-api postgres prometheus redis`, that every dashboard/demo port is bound to 127.0.0.1, that Prometheus and Alertmanager use pinned `v…` tags, and that the Alertmanager token is a read-only file mount (no token variable) |
 | `java` | Temurin JDK 25 (Maven cache keyed on `pom.xml`) → `docker info` → `mvn -B test` → report check |
 | `python` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `docker info` → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check |
+| `checkout-demo` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check (`tests.test_app=46`) |
+| `monitoring` | Reads the Prometheus and Alertmanager images from the resolved Compose config (so the checks use the same versions) → `promtool check config` → `promtool check rules` → `promtool test rules` → `amtool check-config` with a dummy token file created for that step only |
 | `dashboard` | Node.js latest LTS (`lts/*`, npm cache keyed on `package-lock.json`) → `npm ci` → lint → typecheck → test (Vitest, fake API) → build |
 
 **Report check**: `.github/scripts/check_test_reports.py` reads the JUnit XML reports and fails the job
@@ -678,8 +793,8 @@ no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_
 throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
 `tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14` and
 `tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
-`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=62`,
-`IncidentListIntegrationTest=17`,
+`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=67`,
+`IncidentListIntegrationTest=17`, `AlertmanagerWebhookIntegrationTest=12`,
 `TokenCliIntegrationTest=5` and `ApiTokenLogSafetyIntegrationTest=1`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.

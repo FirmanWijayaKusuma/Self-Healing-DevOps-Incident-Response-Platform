@@ -79,7 +79,8 @@ class SecurityIntegrationTest {
         GET_AI_USAGE(200, readers()),
         APPROVE(200, EnumSet.of(ApiRole.APPROVER, ApiRole.ADMIN)),
         REJECT(200, EnumSet.of(ApiRole.APPROVER, ApiRole.ADMIN)),
-        GET_ME(200, EnumSet.allOf(ApiRole.class));
+        GET_ME(200, EnumSet.allOf(ApiRole.class)),
+        ALERTMANAGER_WEBHOOK(200, EnumSet.of(ApiRole.INGEST, ApiRole.ADMIN));
 
         final int allowedStatus;
         final Set<ApiRole> allowed;
@@ -164,6 +165,8 @@ class SecurityIntegrationTest {
             case REJECT -> post("/api/v1/remediations/{id}/reject", proposal())
                     .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"not now\"}");
             case GET_ME -> get("/api/v1/me");
+            case ALERTMANAGER_WEBHOOK -> post("/api/v1/alerts/alertmanager").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"version\":\"4\",\"status\":\"firing\",\"alerts\":[]}");
         };
     }
 
@@ -182,7 +185,8 @@ class SecurityIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"GET_INCIDENT", "CREATE_INCIDENT", "APPROVE", "GET_AI_USAGE", "LIST_INCIDENTS", "GET_ME"})
+    @ValueSource(strings = {"GET_INCIDENT", "CREATE_INCIDENT", "APPROVE", "GET_AI_USAGE", "LIST_INCIDENTS", "GET_ME",
+            "ALERTMANAGER_WEBHOOK"})
     void missingTokenIs401(String endpoint) throws Exception {
         mvc.perform(request(Endpoint.valueOf(endpoint)))
                 .andExpect(status().isUnauthorized())

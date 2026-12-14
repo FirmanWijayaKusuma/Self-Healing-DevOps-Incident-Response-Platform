@@ -12,9 +12,16 @@ public record IncidentResponse(
         String title,
         Map<String, Object> rawPayload,
         IncidentStatus status,
-        Instant createdAt) {
+        Instant createdAt,
+        IncidentAlert alert) {
 
+    /** Without alert information (POST response: a new incident from the generic endpoint). */
     static IncidentResponse from(Incident incident) {
+        return from(incident, null);
+    }
+
+    /** {@code alert} is null unless the incident came from an Alertmanager alert (Task 008). */
+    static IncidentResponse from(Incident incident, IncidentAlert alert) {
         return new IncidentResponse(
                 incident.getId(),
                 incident.getSource(),
@@ -23,6 +30,7 @@ public record IncidentResponse(
                 incident.getTitle(),
                 incident.getRawPayload(),
                 incident.getStatus(),
-                incident.getCreatedAt());
+                incident.getCreatedAt(),
+                alert);
     }
 }

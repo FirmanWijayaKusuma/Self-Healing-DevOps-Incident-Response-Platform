@@ -41,6 +41,16 @@ export interface IncidentPage {
   nextCursor: string | null
 }
 
+/** The Alertmanager alert episode an incident came from (GET /api/v1/incidents/{id} only). */
+export interface IncidentAlert {
+  status: 'FIRING' | 'RESOLVED'
+  alertname: string | null
+  fingerprint: string
+  startsAt: string
+  lastSeenAt: string
+  resolvedAt: string | null
+}
+
 export interface Incident {
   id: string
   source: string
@@ -50,6 +60,8 @@ export interface Incident {
   rawPayload: JsonObject
   status: IncidentStatus
   createdAt: string
+  /** null (or absent, before Task 008) unless the incident came from an Alertmanager alert. */
+  alert?: IncidentAlert | null
 }
 
 export interface Investigation {

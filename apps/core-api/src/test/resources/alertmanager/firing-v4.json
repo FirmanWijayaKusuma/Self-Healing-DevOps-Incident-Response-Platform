@@ -1,0 +1,41 @@
+{
+  "receiver": "core-api",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "CheckoutDemoHighErrorRate",
+        "service": "checkout-demo",
+        "severity": "critical"
+      },
+      "annotations": {
+        "description": "33.21% of checkouts failed over the last minute (threshold 20%).",
+        "summary": "checkout-demo error rate above 20%"
+      },
+      "startsAt": "2026-12-14T09:18:05.354Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://697160e64296:9090/graph?g0.expr=sum%28rate%28checkout_requests_total%7Bjob%3D%22checkout-demo%22%2Coutcome%3D%22error%22%7D%5B1m%5D%29%29+%2F+sum%28rate%28checkout_requests_total%7Bjob%3D%22checkout-demo%22%7D%5B1m%5D%29%29+%3E+0.2&g0.tab=1",
+      "fingerprint": "4e60d208408a1a9a"
+    }
+  ],
+  "notification_reason": "first notification",
+  "groupLabels": {
+    "alertname": "CheckoutDemoHighErrorRate",
+    "service": "checkout-demo"
+  },
+  "commonLabels": {
+    "alertname": "CheckoutDemoHighErrorRate",
+    "service": "checkout-demo",
+    "severity": "critical"
+  },
+  "commonAnnotations": {
+    "description": "33.21% of checkouts failed over the last minute (threshold 20%).",
+    "summary": "checkout-demo error rate above 20%"
+  },
+  "routeLabels": {},
+  "externalURL": "http://0cbe5438a618:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"CheckoutDemoHighErrorRate\", service=\"checkout-demo\"}",
+  "truncatedAlerts": 0
+}

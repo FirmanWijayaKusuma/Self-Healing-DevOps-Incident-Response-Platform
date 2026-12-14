@@ -110,6 +110,38 @@ describe('incident detail', () => {
     expect(screen.getByText('ai-agent-worker', { exact: false })).toBeInTheDocument()
   })
 
+  it('shows the alert episode of an incident from Alertmanager', async () => {
+    server.use(
+      http.get(`${API}/incidents/:id`, () =>
+        HttpResponse.json(
+          incident({
+            source: 'alertmanager',
+            alert: {
+              status: 'RESOLVED',
+              alertname: 'CheckoutDemoHighErrorRate',
+              fingerprint: 'a1b2c3d4e5f60718',
+              startsAt: '2026-12-14T10:00:00Z',
+              lastSeenAt: '2026-12-14T10:06:00Z',
+              resolvedAt: '2026-12-14T10:07:00Z',
+            },
+          }),
+        ),
+      ),
+    )
+    renderApp({ token: VIEWER_TOKEN, path: '/incidents/11111111-1111-4111-8111-111111111111' })
+
+    const alert = await screen.findByLabelText('Alert')
+    expect(alert).toHaveTextContent('Alert CheckoutDemoHighErrorRate: RESOLVED')
+    expect(alert).toHaveTextContent('resolved')
+  })
+
+  it('shows no alert line for incidents from other sources', async () => {
+    renderApp({ token: VIEWER_TOKEN, path: '/incidents/11111111-1111-4111-8111-111111111111' })
+
+    expect(await screen.findByText('Checkout returns 5xx since the last deploy.')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Alert')).not.toBeInTheDocument()
+  })
+
   it('says when no investigation is stored yet', async () => {
     server.use(
       http.get(`${API}/incidents/:id/investigation`, () =>

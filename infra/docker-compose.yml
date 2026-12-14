@@ -39,9 +39,9 @@ services:
   # manually started core-api. Healthy = /actuator/health/readiness UP (PostgreSQL reachable, app ready).
   # Redis is not part of readiness: the outbox keeps events and retries while Redis is down.
   # /actuator/health stays the full diagnostic view (includes Redis).
-  # Also part of profile "ui": the dashboard proxies /api/ to it.
+  # Also part of profile "ui" (the dashboard proxies /api/ to it) and "demo" (Alertmanager sends alerts to it).
   core-api:
-    profiles: ["worker", "ui"]
+    profiles: ["worker", "ui", "demo"]
     build:
       context: ../apps/core-api
     environment:
@@ -185,6 +185,93 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # Opt-in (profile "demo", Task 008): a real alert source. checkout-demo exposes metrics and chaos switches,
+  # Prometheus scrapes it and evaluates the rules, Alertmanager sends the alerts to core-api with an INGEST token.
+  # `--profile demo` alone starts postgres, redis, core-api and these three; add `--profile worker` for the AI
+  # investigation and `--profile ui` for the dashboard. All ports are on loopback only.
+  checkout-demo:
+    profiles: ["demo"]
+    build:
+      context: ../apps/checkout-demo
+    environment:
+      CHECKOUT_DEMO_TRAFFIC_RPS: ${CHECKOUT_DEMO_TRAFFIC_RPS:-5}   # internal checkouts per second, 0..50
+    ports:
+      - "127.0.0.1:${CHECKOUT_DEMO_PORT:-8090}:8090"   # chaos endpoints have no auth: loopback only
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped   # chaos state is in memory only: `restart checkout-demo` brings back a healthy service
+
+  prometheus:
+    profiles: ["demo"]
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      checkout-demo:
+        condition: service_started   # not "healthy": an unhealthy or stopped target is what the alerts are for
+      alertmanager:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # The INGEST token is a file mounted read-only (infra/secrets/ is git-ignored; see infra/secrets/README.md).
+  # When the file is missing, Docker Engine on Linux refuses the mount (create_host_path: false), but Docker
+  # Desktop creates an empty DIRECTORY at that path instead. The check below therefore refuses to start unless the
+  # token is a non-empty readable file, with a message that points to the README (the container keeps restarting
+  # until the file is fixed). The token is read per notification, never printed.
+  alertmanager:
+    profiles: ["demo"]
+    image: prom/alertmanager:v0.35.1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        f=/etc/alertmanager/secrets/ingest-token
+        if [ ! -f "$$f" ] || [ ! -s "$$f" ] || [ ! -r "$$f" ]; then
+          echo "infra/secrets/alertmanager-ingest-token is missing, empty, unreadable or a directory; see infra/secrets/README.md. Refusing to start." >&2
+          exit 1
+        fi
+        exec /bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - type: bind
+        source: ./secrets/alertmanager-ingest-token
+        target: /etc/alertmanager/secrets/ingest-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    depends_on:
+      core-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   redis-data:
+  prometheus-data:
+  alertmanager-data:

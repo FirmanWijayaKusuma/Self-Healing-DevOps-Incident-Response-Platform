@@ -22,10 +22,12 @@ public class IncidentController {
 
     private final IncidentService service;
     private final IncidentListQuery listQuery;
+    private final IncidentAlertLookup alerts;
 
-    public IncidentController(IncidentService service, IncidentListQuery listQuery) {
+    public IncidentController(IncidentService service, IncidentListQuery listQuery, IncidentAlertLookup alerts) {
         this.service = service;
         this.listQuery = listQuery;
+        this.alerts = alerts;
     }
 
     /**
@@ -55,7 +57,8 @@ public class IncidentController {
 
     @GetMapping("/{id}")
     public IncidentResponse get(@PathVariable UUID id) {
-        return IncidentResponse.from(service.get(id));
+        Incident incident = service.get(id);
+        return IncidentResponse.from(incident, alerts.forIncident(id).orElse(null));
     }
 
     @ExceptionHandler(IncidentNotFoundException.class)

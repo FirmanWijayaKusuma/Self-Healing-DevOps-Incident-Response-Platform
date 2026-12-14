@@ -46,6 +46,9 @@ class IncidentControllerTest {
     @MockitoBean
     private IncidentListQuery listQuery;
 
+    @MockitoBean
+    private IncidentAlertLookup alertLookup;
+
     @Test
     void listParsesItsParametersAndRejectsInvalidOnes() throws Exception {
         when(listQuery.find(any())).thenReturn(new IncidentPage(List.of(), null));

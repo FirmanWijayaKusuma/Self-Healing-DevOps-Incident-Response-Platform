@@ -190,6 +190,21 @@ export function IncidentDetailPage({ id }: { id: string }) {
             {incident.serviceName} · from {incident.source} · <Time value={incident.createdAt} />
           </span>
         </p>
+        {incident.alert ? (
+          <p aria-label="Alert">
+            Alert{incident.alert.alertname ? ` ${incident.alert.alertname}` : ''}:{' '}
+            <Badge tone={incident.alert.status === 'FIRING' ? 'red' : 'green'}>{incident.alert.status}</Badge>{' '}
+            <span className="muted">
+              since <Time value={incident.alert.startsAt} />
+              {incident.alert.resolvedAt ? (
+                <>
+                  {' '}
+                  · resolved <Time value={incident.alert.resolvedAt} />
+                </>
+              ) : null}
+            </span>
+          </p>
+        ) : null}
       </header>
 
       <section aria-labelledby="investigation-heading">

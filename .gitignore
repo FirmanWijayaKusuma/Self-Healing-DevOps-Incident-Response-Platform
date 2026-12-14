@@ -9,3 +9,6 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 test-results/
+# Local secret files (e.g. the Alertmanager INGEST token); only the explanation is tracked.
+infra/secrets/*
+!infra/secrets/README.md

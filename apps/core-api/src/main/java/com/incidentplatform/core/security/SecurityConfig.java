@@ -22,6 +22,7 @@ import tools.jackson.databind.json.JsonMapper;
  *   <li>{@code GET /actuator/health}: public, overall status only; components and details for ADMIN
  *       ({@code management.endpoint.health.show-components/show-details: when-authorized, roles: ADMIN});</li>
  *   <li>{@code POST /api/v1/incidents}: INGEST or ADMIN;</li>
+ *   <li>{@code POST /api/v1/alerts/alertmanager}: INGEST or ADMIN (Alertmanager webhook, Task 008);</li>
  *   <li>{@code POST /api/v1/remediations/{id}/approve} and {@code /reject}: APPROVER (or ADMIN);</li>
  *   <li>{@code GET /api/v1/me}: every authenticated role, INGEST included (explicit exception);</li>
  *   <li>{@code GET /api/v1/**}: VIEWER (or APPROVER, ADMIN); INGEST may not read;</li>
@@ -52,7 +53,7 @@ public class SecurityConfig {
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/liveness",
                                 "/actuator/health/readiness").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/v1/incidents").hasAnyRole(
+                        .requestMatchers(HttpMethod.POST, "/api/v1/incidents", "/api/v1/alerts/alertmanager").hasAnyRole(
                                 ApiRole.INGEST.name(), ApiRole.ADMIN.name())
                         .requestMatchers(HttpMethod.POST, "/api/v1/remediations/*/approve",
                                 "/api/v1/remediations/*/reject").hasRole(ApiRole.APPROVER.name())

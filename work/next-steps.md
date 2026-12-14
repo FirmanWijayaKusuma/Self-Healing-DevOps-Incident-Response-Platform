@@ -50,6 +50,16 @@ enabled rather than silently skipping when Docker is unavailable.
 Before the first commit, inspect all untracked files, confirm secrets are not
 included, and verify `graphify-out/` remains ignored.
 
+### 7. Enrich alert incidents (added 2026-12-14, from the Task 008 smoke test)
+
+Enrich alert incidents: attach a Prometheus metrics snapshot (error rate, p95 latency and request rate over the last 5 minutes) and a summary of the service's most recent errors to `rawPayload`, so the AI has material for a root cause. Today an Alertmanager incident carries only labels and annotations: the Task 008 smoke test got confidence 15 % and an empty `rootCause`.
+
+Notes for the design:
+- Query Prometheus (`/api/v1/query`) at ingestion time or in the worker, with a short timeout, and never fail
+  the alert because the snapshot is missing.
+- The values go through the worker's sanitizer like the rest of `rawPayload`; keep the snapshot small and bounded.
+- "Recent errors" needs a source the service exposes (e.g. a bounded error summary endpoint or log query), not raw logs.
+
 ## Deferred items
 
 - MongoDB / Debezium

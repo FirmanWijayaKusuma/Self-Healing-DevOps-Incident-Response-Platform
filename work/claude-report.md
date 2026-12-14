@@ -1,5 +1,167 @@
 # Claude Code Report
 
+## Task 008: real alert source (checkout-demo + Prometheus + Alertmanager → core-api)
+
+Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested on the real local stack with all profiles (section 4b). Docker Desktop was running; all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. Claude created no token and no token file; for the smoke test the user created the INGEST token file in `infra/secrets/` (git-ignored, not committed). No token or token prefix appears in this report. No real execution: that is Task 009.
+
+### 1. Change
+
+**core-api: Alertmanager webhook** (package `alert`):
+- **`POST /api/v1/alerts/alertmanager`** (INGEST or ADMIN; added to the access matrix):
+  - Webhook payload version 4.
+  - The body is read by the controller up to 256 KB, then 413, also without `Content-Length`.
+  - 400 `Invalid alert payload` for: not JSON, not an object, `version` ≠ "4", `alerts` not an array, or more than 100 alerts.
+  - Response 200: `{created, deduplicated, resolved, ignored, skipped, incidentIds, skippedAlerts: [{index, reason}]}`.
+- **Mapping** (`AlertmanagerAlert`, pure functions):
+  - `serviceName` = label `service`; an alert without it is skipped and counted.
+  - Severity: critical→CRITICAL, high→HIGH, warning→MEDIUM, info→LOW, otherwise MEDIUM.
+  - Title: `summary`, then `alertname`, then "Alertmanager alert"; cut to 500 characters without splitting a surrogate pair.
+  - `source` = `alertmanager`.
+  - `rawPayload`: only labels, annotations, startsAt, fingerprint and generatorURL; at most 32 entries per map and values up to 1000 characters, with `truncated` when cut.
+  - Malformed alerts (bad status, fingerprint, startsAt or labels) are skipped with a fixed reason; the rest of the batch still runs.
+- **Same incident path:**
+  - The alert is validated with the same Bean Validation rules (`Validator`) as `POST /api/v1/incidents`.
+  - Then `IncidentService.create`: incident plus `incident.created` outbox event in one transaction. There is no duplicated logic.
+- **Flyway V9 `alert_receipts`** (V1..V8 unchanged):
+  - Columns: id, fingerprint, starts_at, incident_id (FK, UNIQUE), alertname, service_name, status `FIRING|RESOLVED` (CHECK), first_seen_at, last_seen_at, resolved_at.
+  - `UNIQUE (fingerprint, starts_at)`; CHECK that `resolved_at` is set exactly when RESOLVED.
+- **Dedup per episode** (`AlertIngestService`, one transaction per alert):
+  - A known episode only touches `last_seen_at`.
+  - A new episode creates the incident, flushes, then `INSERT … ON CONFLICT (fingerprint, starts_at) DO NOTHING`.
+  - Losing that race rolls back its own incident and outbox event, and the alert counts as deduplicated.
+  - The same fingerprint with a new `startsAt` is a new episode, so a new incident.
+- **Resolved:**
+  - `UPDATE … SET status='RESOLVED', resolved_at=endsAt WHERE … AND status='FIRING' RETURNING` plus one `audit_logs` row (entity_type ALERT, action ALERT_RESOLVED, actor = the token's username) in the same transaction.
+  - No receipt, or already resolved → `ignored`.
+- **Errors:** a database error is not swallowed. It returns 5xx and Alertmanager retries, which is safe because each episode is idempotent.
+- **`GET /api/v1/incidents/{id}`** gets an extra `alert` field (null, or `{status, alertname, fingerprint, startsAt, lastSeenAt, resolvedAt}`) read from `alert_receipts`. Existing fields are unchanged.
+- The dashboard shows an "Alert …: FIRING/RESOLVED" line on the detail page (type + 2 tests).
+
+**`apps/checkout-demo`** (FastAPI + prometheus_client):
+- **Endpoints:**
+  - `/healthz`, `/metrics`, `POST /checkout`.
+  - Chaos: `GET /chaos`, `POST /chaos/errors {rate 0..1}`, `/chaos/latency {ms 0..5000}`, `/chaos/unhealthy {enabled}`, `/chaos/reset`.
+  - Strict pydantic models with `extra=forbid` and no NaN/Inf. Errors are a 400 (not 422) that never echoes the input.
+- **Traffic generator:** 5 checkouts per second (`CHECKOUT_DEMO_TRAFFIC_RPS` 0..50), with no HTTP and at most 100 in flight.
+- **Chaos simulation:** latency is `asyncio.sleep` and errors are a random draw. No CPU burn, no leak. The state lives only in memory, so a restart recovers.
+- **Metrics:**
+  - `checkout_requests_total{outcome}`; both series start at 0.
+  - `checkout_request_duration_seconds` histogram.
+  - Gauges for the chaos switches.
+- **Docker:** `python:3.14-alpine` (102 MB), user uid 10002, healthcheck via urllib, port `127.0.0.1:8090`.
+
+**Prometheus + Alertmanager** (Compose profile `demo`; core-api is now in `worker`, `ui` and `demo`):
+- **Images:** `prom/prometheus:v3.17.0` and `prom/alertmanager:v0.35.1`, ports 127.0.0.1:9090/9093, named volumes.
+- **Prometheus:** scrapes checkout-demo every 5 s and evaluates rules every 15 s.
+- **Rules** (`infra/prometheus/rules/checkout-demo.yml`): HighErrorRate (> 20 % for 1m, critical), HighLatency (p95 > 1 s for 1m, warning), Down (`up == 0` for 30s, critical). All have `service="checkout-demo"` and a summary/description.
+- **Alertmanager:**
+  - One webhook receiver to core-api: `send_resolved`, `max_alerts: 100`, group_by `[alertname, service]`, 10s / 30s / 1h.
+  - Bearer token from `credentials_file` `/etc/alertmanager/secrets/ingest-token`, mounted read-only from `infra/secrets/alertmanager-ingest-token`.
+- **Token file:**
+  - `infra/secrets/*` is git-ignored except its README, which explains how to create the file without printing the token (PowerShell as given in the task, plus bash), the symptoms and the fixes.
+  - Alertmanager's start command refuses to run without a non-empty, readable token file (see decision 6).
+- `.env.example` gets `CHECKOUT_DEMO_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT` and `CHECKOUT_DEMO_TRAFFIC_RPS`, none of them secrets. The three API keys stay empty.
+
+**CI:**
+- **`compose`:** validates all four profiles, then checks:
+  - the `demo` service list;
+  - loopback-only ports;
+  - pinned `v…` tags;
+  - the token is a read-only file mount, not an environment variable.
+- **New `checkout-demo` job:** pytest plus the report check, `tests.test_app=46`.
+- **New `monitoring` job:** reads both images from the resolved Compose config (so the versions always match), then runs `promtool check config`, `check rules` and `test rules`, and `amtool check-config` with a dummy token file created in `$RUNNER_TEMP` for that step only.
+- **Java report check:** `SecurityIntegrationTest=67` and a new `AlertmanagerWebhookIntegrationTest=12`.
+
+### 2. Files
+
+- **Modified:** `.gitignore`, `.github/workflows/ci.yml`, `README.md`, `docs/architecture.md`, `work/claude-report.md`, `infra/docker-compose.yml`, `infra/.env.example`, `apps/ai-agent-worker/tests/test_persistence.py` (`LATEST_MIGRATION = 9`), `IncidentController.java`, `IncidentResponse.java`, `SecurityConfig.java`, `IncidentControllerTest.java`, `SecurityIntegrationTest.java`, `apps/dashboard/src/api/types.ts`, `apps/dashboard/src/pages/IncidentDetailPage.tsx`, `apps/dashboard/src/test/incidents.test.tsx`.
+- **New (core-api):**
+  - Main code: `alert/AlertmanagerAlert.java`, `alert/AlertIngestService.java`, `alert/AlertReceiptRepository.java`, `alert/AlertmanagerController.java`, `incident/IncidentAlert.java`, `incident/IncidentAlertLookup.java`, `db/migration/V9__create_alert_receipts.sql`.
+  - Tests: `alert/AlertmanagerAlertTest.java` (15), `alert/AlertmanagerBodyLimitTest.java` (2), `alert/AlertmanagerWebhookIntegrationTest.java` (12), and the fixture `src/test/resources/alertmanager/firing-v4.json` (a body captured from the real Alertmanager).
+- **New (`apps/checkout-demo/`):** `pyproject.toml`, `README.md`, `Dockerfile`, `.dockerignore`, `src/checkout_demo/{__init__,__main__,app}.py`, `tests/test_app.py`.
+- **New (infra):** `prometheus/prometheus.yml`, `prometheus/rules/checkout-demo.yml`, `prometheus/tests/checkout-demo-test.yml`, `alertmanager/alertmanager.yml`, `secrets/README.md`.
+
+### 3. Validation
+
+| Check | Result |
+|-------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK (default services still `postgres redis`) |
+| `docker compose ... --profile worker --profile ai --profile ui --profile demo config -q` | OK; `--profile demo` = `alertmanager checkout-demo core-api postgres prometheus redis`, ports 8090/9090/9093/3000 on 127.0.0.1 |
+| `cd apps/core-api && mvn -B test` | **253 tests, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESS (was 219: +15 mapping, +2 body limit, +12 webhook integration, +5 security matrix) |
+| Report check with the CI `--expect` values | OK; `AlertmanagerWebhookIntegrationTest` 12, `SecurityIntegrationTest` 67 |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **560 passed** (V9 applied by the persistence tests) |
+| `cd apps/checkout-demo && .venv/Scripts/python -m pytest` | **46 passed**; report check `tests.test_app=46` OK |
+| `cd apps/dashboard && npm ci && npm run lint && npm run typecheck && npm test && npm run build` | OK. 0 lint warnings; **27/27 tests**; build OK |
+| `promtool check config` / `check rules` (prom/prometheus:v3.17.0) | SUCCESS (3 rules) |
+| `promtool test rules infra/prometheus/tests/checkout-demo-test.yml` | SUCCESS: 30 % errors fire after 1m and not at 45s; 5 % and no traffic never fire; p95 = 1.469 s fires; down fires after 30s |
+| `amtool check-config` (prom/alertmanager:v0.35.1, dummy token) | SUCCESS |
+| `docker compose ... --profile demo build checkout-demo` and container smoke | OK; uid 10002, metrics move, `{"rate":2}` → 400, healthcheck OK |
+| CI workflow YAML | parses; jobs: compose, java, python, checkout-demo, monitoring, dashboard. The `compose` demo check runs green locally against the real config |
+
+### 4. End-to-end check of the alert chain (no token created)
+
+The local stack's database was not touched. I ran an isolated Compose project (`-p am-e2e`) with:
+- the real built checkout-demo image;
+- Prometheus and Alertmanager with the repository's config files and the pinned images;
+- a stub `core-api` (Python HTTP server) that logs every webhook and checks the Authorization header;
+- a dummy token file in a temp folder.
+
+| Step | Result |
+|------|--------|
+| `POST /chaos/errors {"rate":0.3}` | Prometheus fired `CheckoutDemoHighErrorRate`; Alertmanager posted to `/api/v1/alerts/alertmanager` about 85 s later |
+| Webhook | `version` "4", `status` firing, labels `alertname/service/severity`, summary as written, fingerprint 16 hex, `startsAt` with milliseconds, `endsAt` `0001-01-01T00:00:00Z`; **Bearer token from the file matched** |
+| `POST /chaos/reset` | About 50 s later a `resolved` notification with the **same fingerprint and startsAt** and a real `endsAt`, so it matches the receipt exactly |
+
+The captured firing body is the fixture of a new Java test: it creates the incident, then the same body as resolved resolves it. The stack, its volumes and the temp files were removed afterwards.
+
+Also checked: the token-file guard in an isolated project.
+- **Without the file:** Docker Desktop created an empty directory despite `create_host_path: false`, and Alertmanager logged the clear refusal message.
+- **With a dummy file** (temp folder, via an override): Alertmanager became healthy.
+
+The stray directory created by that test was removed; `infra/secrets/` holds only `README.md`.
+
+### 4b. Smoke test on the real local stack (all profiles)
+
+Run by the user with `--profile worker --profile ai --profile ui --profile demo` (DeepSeek through LiteLLM, the real
+core-api, worker, dashboard, checkout-demo, Prometheus and Alertmanager). Times are local (WIB).
+
+| # | Check | Result |
+|---|-------|--------|
+| 1 | INGEST token file | Created by the user in `infra/secrets/` (47 bytes); git-ignored, not committed |
+| 2 | Stack | 9 services healthy |
+| 3 | `POST /chaos/errors {"rate": 0.5}` at 17:02:46 | `CheckoutDemoHighErrorRate` firing at 17:03:20 |
+| 4 | Webhook → incident | Created automatically at 17:03:30: source `alertmanager`, severity CRITICAL, service `checkout-demo`; **one** incident for the episode, despite repeated notifications |
+| 5 | AI investigation (DeepSeek) | COMPLETED: priority P1, category `error-rate`, confidence 15 %, empty root cause, because the alert payload carries little context (see follow-ups) |
+| 6 | `POST /chaos/reset` at 17:04:54 | Alert RESOLVED at 17:05:35; the incident stays OPEN (as designed: closing it is a human decision) |
+
+Every check passed. From chaos to incident took 44 s, and from reset to resolution 41 s.
+
+### 5. Design decisions
+
+1. **Episode = (fingerprint, startsAt).** Alertmanager keeps both stable for the life of an alert and its resolution (confirmed with the real payload). A repeat notification (every `group_interval`, and every retry) is deduplicated; a later re-fire has a new `startsAt`, so it gets a new incident, as asked.
+2. **Concurrency is decided by the unique constraint.** The insert is `ON CONFLICT DO NOTHING`, with no check-then-insert. The loser rolls back its incident and outbox event. Two tests cover this:
+   - four concurrent senders, over five rounds;
+   - a deterministic test in which another transaction holds the key and the test waits until the webhook is actually blocked on the lock (`pg_stat_activity`). This proves the rollback branch.
+3. **One transaction per alert.** One bad alert never rolls back the others. Malformed input is *skipped* (counted, with a fixed reason). Database errors still fail the request, so Alertmanager retries instead of losing alerts.
+4. **A resolved alert does not close the incident.** It marks the episode and writes an audit row; closing the incident stays a human decision. An already resolved episode → `ignored`, so a repeated resolved notification writes no second audit row.
+5. **Body limit in the controller, not a filter.** The body is read as a bounded stream after authentication, so an unauthenticated caller gets 401 without the body being read. `Content-Length` is checked first, and chunked bodies are bounded too (unit test).
+6. **Token file plus a start check.** The task asked for `credentials_file` (the token never appears in config, environment or `docker compose config`). Docker Desktop turns a missing bind source into a directory even with `create_host_path: false`, and so do Compose `secrets:` (both tested). Hence the shell check in Alertmanager's command. On Linux Docker Engine `create_host_path: false` already makes `up` fail. Both symptoms are in `infra/secrets/README.md`.
+7. **CI uses the images from the Compose file** for promtool and amtool, so a version bump cannot leave CI checking a different version.
+8. **checkout-demo has no auth on chaos** and is therefore published on 127.0.0.1 only. `CheckoutDemoDown` is triggered by stopping the container. The `unhealthy` switch affects only `/healthz` (health and metrics are separate signals).
+9. **Additive `alert` field** on `GET /incidents/{id}`; POST and list responses are unchanged apart from `alert: null` on the single-incident shape.
+10. **Max alerts.** Alertmanager is configured with `max_alerts: 100`, matching the API limit of 100 alerts per request.
+
+### 6. Blockers and follow-ups
+
+- **No blockers.**
+- **Full loop with the real core-api:** not possible during implementation, because no token file could be created. The user ran it afterwards (section 4b, 6/6 passed).
+- **Follow-ups:**
+  - **Backlog (also in `work/next-steps.md`, item 7):** Enrich alert incidents: attach a Prometheus metrics snapshot (error rate, p95 latency and request rate over the last 5 minutes) and a summary of the service's most recent errors to `rawPayload`, so the AI has material for a root cause. Today an Alertmanager incident carries only labels and annotations: the Task 008 smoke test got confidence 15 % and an empty `rootCause`.
+  - Task 009: real remediation against checkout-demo.
+  - Optionally closing incidents after resolution with review.
+  - Alertmanager inhibition (Down suppresses ErrorRate).
+  - Metrics on webhook counts.
+
 ## Task 007: web dashboard and the two read endpoints it needs
 
 Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested in the browser against the real local stack (see section 4). Docker Desktop was running; all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. No token was created in the local database, and no token or secret value appears in this report (the dashboard tests use obviously fake strings). The tokens for the browser smoke test were created and revoked by the user, outside this task.

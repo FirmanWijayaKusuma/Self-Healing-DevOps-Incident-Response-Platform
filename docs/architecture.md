@@ -1,11 +1,15 @@
 # Architecture
 
-This document describes the architecture as implemented (Task 001–007). Planned slices are marked as
+This document describes the architecture as implemented (Task 001–008). Planned slices are marked as
 such.
 
 ## Current flow
 
 ```text
+Alert source (demo)             checkout-demo /metrics -> Prometheus (rules) -> Alertmanager (Compose profile "demo")
+  -> Alertmanager webhook       POST /api/v1/alerts/alertmanager (INGEST token from a file)
+                                one incident per alert episode (fingerprint + startsAt), via the same path as below
+
 Incident API                    POST /api/v1/incidents
   -> PostgreSQL outbox          incidents + outbox_events, one transaction
   -> Redis Stream               OutboxPublisher -> XADD incident.created
@@ -46,6 +50,8 @@ Browser                    -> dashboard (nginx, Compose profile "ui", 127.0.0.1:
 | Redis Streams | Event transport. One stream per event type: `incident.created`, `remediation.approved` |
 | Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals with the **simulated** executor and is the only writer of `remediation_executions` |
 | Dashboard (optional) | React + Vite + TypeScript single-page app in `apps/dashboard`, served by nginx (non-root) in Compose profile `ui`. A client of the core-api only: it holds no data and no secret of its own, and calls the API with the user's API token |
+| checkout-demo (optional) | Fake checkout service (FastAPI, `apps/checkout-demo`, profile `demo`): Prometheus metrics, an internal traffic generator and in-memory chaos switches (error rate, latency, unhealthy). The demo's alert source; no real business logic |
+| Prometheus + Alertmanager (optional) | Profile `demo`, pinned images. Prometheus scrapes checkout-demo every 5 s and evaluates `infra/prometheus/rules/` every 15 s; Alertmanager groups the alerts and posts them to core-api with an INGEST token read from a file |
 | LiteLLM gateway (optional) | OpenAI-compatible proxy in front of the DeepSeek and Gemini APIs (`ghcr.io/berriai/litellm`, profile `ai`). Holds `DEEPSEEK_API_KEY` and `GEMINI_API_KEY`; the worker authenticates with `LITELLM_MASTER_KEY` |
 
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
@@ -57,7 +63,10 @@ opt-in through the profile `ai`; when that profile is active the worker also wai
 healthy (`depends_on … required: false`, so the `worker` profile alone does not need it). The
 profile `ui` starts core-api and the dashboard (core-api belongs to both `worker` and `ui`); the dashboard
 waits for core-api healthy, has its own healthcheck (`/healthz`) and publishes `127.0.0.1:${DASHBOARD_PORT:-3000}`
-only.
+only. The profile `demo` starts core-api (so core-api is in `worker`, `ui` and `demo`), checkout-demo,
+Prometheus and Alertmanager. Alertmanager waits for core-api healthy; Prometheus only waits for its targets to be
+*started*, because an unhealthy or stopped checkout-demo is exactly what it must report. All demo ports are on
+127.0.0.1 (8090, 9090, 9093).
 
 ### Health semantics
 
@@ -91,8 +100,10 @@ authorization"): 401 without a valid token, 403 with the wrong role.
 - `GET /api/v1/me` (every role, INGEST too): `{"username", "role"}` of the token's user. The dashboard
   uses it to check a token at login and to decide whether to show approve / reject.
 - `POST /api/v1/incidents`
+- `POST /api/v1/alerts/alertmanager` (INGEST, ADMIN; see "Alert ingestion" below)
 - `GET /api/v1/incidents` (list, newest first; see "Incident list" below)
-- `GET /api/v1/incidents/{id}`
+- `GET /api/v1/incidents/{id}`: also `alert` (null, or the Alertmanager episode: `status`, `alertname`,
+  `fingerprint`, `startsAt`, `lastSeenAt`, `resolvedAt`). The field is new; the existing fields are unchanged.
 - `GET /api/v1/incidents/{id}/investigation`
   - `200` with the investigation;
   - `404` problem detail titled `Investigation not found` while the worker has not stored a result yet;
@@ -156,6 +167,18 @@ Written only by the token CLI in core-api, read by the request filter. The worke
 | `api_tokens.token_hash` | Lowercase hex SHA-256 of the full token, unique. The token itself is never stored |
 | `api_tokens.token_prefix` | First 8 characters (`ipt_` + 4), to name the token in list / revoke |
 | `api_tokens.name`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` | `expires_at` NULL = never; `revoked_at` NULL = active; `last_used_at` written at most once per minute |
+
+### Alert receipts (`alert_receipts`, Flyway V9)
+
+One row per Alertmanager alert **episode**, written only by core-api's webhook.
+
+| Column | Notes |
+|--------|-------|
+| `fingerprint`, `starts_at` | The episode. `UNIQUE (fingerprint, starts_at)`: the same alert firing again later has a new `starts_at`, so it is a new episode |
+| `incident_id` | The incident created for the episode. FK to `incidents`, `UNIQUE` (one incident per episode; also the lookup index for `GET /incidents/{id}`) |
+| `alertname`, `service_name` | From the alert labels, for reading without parsing the incident's payload |
+| `status` | `FIRING` or `RESOLVED` (CHECK); `resolved_at` is set exactly when RESOLVED (CHECK) |
+| `first_seen_at`, `last_seen_at`, `resolved_at` | `last_seen_at` moves on every repeated notification; `resolved_at` = the alert's `endsAt` |
 
 ### Investigations (`investigations`, Flyway V3)
 
@@ -768,6 +791,7 @@ role below it. INGEST is separate.
 | `GET /actuator/health/liveness`, `/readiness` | everyone |
 | `GET /actuator/health` | everyone (status only); components and details: ADMIN |
 | `POST /api/v1/incidents` | INGEST, ADMIN |
+| `POST /api/v1/alerts/alertmanager` | INGEST, ADMIN (Alertmanager's own token: INGEST) |
 | `GET /api/v1/me` | every authenticated role, INGEST included (explicit exception, matched before the next rule) |
 | `GET /api/v1/**` | VIEWER, APPROVER, ADMIN (not INGEST) |
 | `POST /api/v1/remediations/{id}/approve`, `/reject` | APPROVER, ADMIN |
@@ -843,6 +867,95 @@ frame-ancestors 'none'` (no inline script or style; the build inlines no assets)
 `Cross-Origin-Opener-Policy: same-origin` and a restrictive `Permissions-Policy`. The access log format
 contains no request headers (so no `Authorization`) and the path without the query string.
 
+## Alert ingestion (Alertmanager webhook)
+
+Task 008 adds a real alert source: `checkout-demo` → Prometheus → Alertmanager → `POST /api/v1/alerts/alertmanager`.
+
+**Request.**
+- Alertmanager's webhook payload version 4: `{version, groupKey, status, receiver, alerts: [...]}`. Each alert
+  has `status`, `labels`, `annotations`, `startsAt`, `endsAt`, `fingerprint` and `generatorURL`.
+- The controller reads the body itself, at most 256 KB, and answers 413 beyond that. It checks
+  `Content-Length` first, then stops reading one byte past the limit, so a chunked body is bounded too.
+- It parses the body as a JSON tree. Not JSON, not an object, `version` ≠ `"4"`, `alerts` not an array or more
+  than 100 alerts → 400 `Invalid alert payload`.
+- Alertmanager is configured with `max_alerts: 100`, so it never sends more.
+
+**Per alert (`AlertmanagerAlert`, pure functions).** A malformed alert is *skipped* with a fixed reason, never an
+echo of the input, and the rest of the batch still runs. It is malformed when:
+- it is not an object;
+- its status is neither `firing` nor `resolved`;
+- `fingerprint` is missing or not `[A-Za-z0-9._:-]{1,128}`;
+- `startsAt` is missing or not RFC 3339 (Go's zero time counts as missing);
+- `labels` is not an object;
+- (firing only) label `service` is missing or longer than 200 characters.
+
+A firing alert maps to a `CreateIncidentRequest`:
+- `source` is `alertmanager`.
+- `serviceName` is label `service`.
+- `severity` comes from label `severity`: `critical`→CRITICAL, `high`→HIGH, `warning`→MEDIUM, `info`→LOW,
+  anything else or none → MEDIUM.
+- `title` is annotation `summary`, else label `alertname`, else "Alertmanager alert". It is cut to 500
+  characters without splitting a surrogate pair.
+- `rawPayload` holds only `labels`, `annotations`, `startsAt`, `fingerprint` and `generatorURL`, not the whole
+  body. It keeps at most 32 labels and 32 annotations, keys of up to 100 characters and values of up to 1000,
+  plus `truncated: true` when something was cut.
+- The request is validated with the same Bean Validation rules as `POST /api/v1/incidents`.
+- The incident is created by `IncidentService.create`: incident and `incident.created` outbox event in one
+  transaction. There is no second creation path. The worker's sanitizer treats this payload like any other.
+
+**Episodes and deduplication.** Each alert runs in its own transaction (`TransactionTemplate`):
+1. `UPDATE alert_receipts SET last_seen_at … WHERE (fingerprint, starts_at)`. One row means a known episode:
+   the alert counts as `deduplicated` and no incident is built. Alertmanager repeats a firing group every
+   `group_interval` and on every retry, so this is the common case.
+2. Otherwise the alert creates the incident and flushes JPA, because the receipt's foreign key needs the row. It
+   then runs `INSERT INTO alert_receipts … ON CONFLICT (fingerprint, starts_at) DO NOTHING`.
+3. If another transaction inserted the same episode concurrently, PostgreSQL makes this INSERT wait for it and
+   then do nothing. The transaction is then marked rollback-only, which removes the incident and its outbox
+   event, and the alert counts as `deduplicated`. Concurrent webhooks therefore yield exactly one incident,
+   without a check-then-insert race. Tests cover four concurrent senders and a deterministic lost claim.
+
+**Resolution.**
+- A resolved alert runs `UPDATE … SET status = 'RESOLVED', resolved_at = endsAt WHERE (fingerprint, starts_at)
+  AND status = 'FIRING' RETURNING …`.
+- `endsAt` falls back to the receipt time when it is missing or before `startsAt`.
+- A changed row writes one `audit_logs` row in the same transaction: `entity_type` ALERT, `entity_id` = receipt
+  id, `action` ALERT_RESOLVED, `actor` = the token's username, and details with fingerprint, alertname,
+  `startsAt` and `endsAt`.
+- No receipt (the alert was skipped or never seen), or one that is already RESOLVED (a repeated notification),
+  counts as `ignored`. The row lock makes concurrent resolutions write one audit row.
+- The incident's own status is not changed: closing an incident is a human decision.
+
+**Response and failures.**
+- 200 `{created, deduplicated, resolved, ignored, skipped, incidentIds, skippedAlerts: [{index, reason}]}`.
+- A database error is **not** counted as skipped. It fails the request with a 5xx so that Alertmanager retries
+  the whole notification. That is safe because every alert is idempotent per episode: alerts that were already
+  stored are deduplicated on the retry.
+
+**Token.**
+- Alertmanager authenticates with an INGEST token, which can create incidents and nothing else.
+- The token is read from a file per notification (`http_config.authorization.credentials_file`). That file is
+  `infra/secrets/alertmanager-ingest-token`, git-ignored and mounted read-only, so the token is never in
+  `alertmanager.yml`, the environment or `docker compose config`.
+- Docker Desktop turns a missing bind-mount source into an empty directory, even with
+  `create_host_path: false`. Alertmanager's start command therefore refuses to run unless the token is a
+  non-empty readable file, and points to `infra/secrets/README.md`.
+
+**Alert rules** (`infra/prometheus/rules/checkout-demo.yml`, unit-tested with `promtool test rules`). Every alert
+has `service: checkout-demo` and a `summary` / `description`:
+- error ratio over 1 m > 20 % for 1 m → critical;
+- p95 latency over 1 m > 1 s for 1 m → warning;
+- `up == 0` for 30 s → critical.
+
+Routing groups by `alertname, service`, with `group_wait` 10 s, `group_interval` 30 s, `repeat_interval` 1 h and
+`send_resolved: true`.
+
+**checkout-demo.**
+- All chaos state is in process memory: a restart restores a healthy service.
+- Latency is `asyncio.sleep`, so there is no CPU burn and no memory growth. Errors are a random draw.
+- The internal generator runs the checkout logic 5 times per second without HTTP, with at most 100 in flight.
+- Chaos inputs outside their range, or of the wrong JSON type, get a 400 that does not echo the input.
+- The chaos endpoints are unauthenticated and therefore published on 127.0.0.1 only.
+
 ## Roadmap
 
 ### Next steps
@@ -862,6 +975,9 @@ contains no request headers (so no `Authorization`) and the path without the que
 - Authentication: OAuth 2.0 / OIDC (Keycloak or another IdP) as described in "Authentication and
   authorization"; until then tokens are managed with the core-api CLI. With an IdP the dashboard would
   sign in with authorization code + PKCE instead of a pasted token.
+- Alerts: real remediation against checkout-demo (Task 009: restart / scale through a controlled executor);
+  optionally closing an incident when its alert resolves, after review; more alert sources (other webhook
+  formats) through the same incident path.
 - Dashboard: an end-to-end test (Playwright) against the real stack in CI, and live updates
   (server-sent events) instead of 15 s polling.
   Databases with approvals from before Task 005b need one `python -m agent_worker.enqueue_approved

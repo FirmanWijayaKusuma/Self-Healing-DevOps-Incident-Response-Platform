@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "checkout-demo"
+version = "0.1.0"
+description = "Fake checkout service with Prometheus metrics and in-memory chaos switches, the alert source of the demo"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168,<1",
+    "uvicorn>=0.56,<1",
+    "prometheus-client>=0.26,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "httpx2>=2.18",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/checkout_demo"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

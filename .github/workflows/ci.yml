@@ -52,6 +52,34 @@ jobs:
           print("dashboard ports:", ports)
           '
 
+      - name: Validate all profiles together (worker + ai + ui + demo)
+        run: docker compose -f infra/docker-compose.yml --profile worker --profile ai --profile ui --profile demo config -q
+
+      - name: The demo profile runs the alert source next to core-api, on loopback only, with pinned images
+        run: |
+          services="$(docker compose -f infra/docker-compose.yml --profile demo config --services | sort | xargs)"
+          echo "demo services: $services"
+          test "$services" = "alertmanager checkout-demo core-api postgres prometheus redis"
+          docker compose -f infra/docker-compose.yml --profile demo config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          for name in ("checkout-demo", "prometheus", "alertmanager"):
+              ports = services[name]["ports"]
+              assert ports and all(p.get("host_ip") == "127.0.0.1" for p in ports), (name, ports)
+          for name in ("prometheus", "alertmanager"):
+              image = services[name]["image"]
+              tag = image.rpartition(":")[2]
+              assert ":" in image and tag not in ("latest", "main") and tag.startswith("v"), image
+          # The INGEST token is a read-only file mount, never an environment variable or a config value.
+          am = services["alertmanager"]
+          token = [v for v in am["volumes"] if v["target"] == "/etc/alertmanager/secrets/ingest-token"]
+          assert len(token) == 1 and token[0]["type"] == "bind" and token[0].get("read_only"), token
+          assert token[0]["source"].replace("\\", "/").endswith("infra/secrets/alertmanager-ingest-token"), token
+          assert not any("TOKEN" in k.upper() for k in (am.get("environment") or {})), "token in the environment"
+          print("demo: loopback ports, pinned images, token as a read-only file")
+          '
+
       - name: Default profile starts only postgres and redis
         run: |
           services="$(docker compose -f infra/docker-compose.yml config --services | sort | xargs)"
@@ -113,10 +141,11 @@ jobs:
           --expect RemediationExecutionIntegrationTest=6
           --expect HealthIntegrationTest=3
           --expect HealthWithoutRedisIntegrationTest=3
-          --expect SecurityIntegrationTest=62
+          --expect SecurityIntegrationTest=67
           --expect TokenCliIntegrationTest=5
           --expect ApiTokenLogSafetyIntegrationTest=1
           --expect IncidentListIntegrationTest=17
+          --expect AlertmanagerWebhookIntegrationTest=12
           target/surefire-reports/TEST-*.xml
 
       - name: Upload test reports
@@ -189,6 +218,90 @@ jobs:
           path: apps/ai-agent-worker/test-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  checkout-demo:
+    name: Python (checkout-demo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/checkout-demo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: apps/checkout-demo/pyproject.toml
+
+      - name: Install checkout-demo with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: python -m pytest
+        run: python -m pytest --junitxml=test-results/junit.xml
+
+      - name: Verify the tests ran (none skipped)
+        run: >-
+          python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
+          --expect tests.test_app=46
+          test-results/junit.xml
+
+  # Prometheus and Alertmanager configuration, checked with the tools of the SAME images Compose runs (the image
+  # names are read from the resolved Compose config, so a version bump in docker-compose.yml is tested here too).
+  monitoring:
+    name: Prometheus + Alertmanager config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Images from the Compose file
+        id: images
+        run: |
+          docker compose -f infra/docker-compose.yml --profile demo config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          print("prometheus=" + services["prometheus"]["image"])
+          print("alertmanager=" + services["alertmanager"]["image"])
+          ' >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - name: promtool check config (includes the rule files)
+        run: >-
+          docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" --entrypoint /bin/promtool
+          "${{ steps.images.outputs.prometheus }}" check config /etc/prometheus/prometheus.yml
+
+      - name: promtool check rules
+        run: >-
+          docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" --entrypoint /bin/promtool
+          "${{ steps.images.outputs.prometheus }}" check rules /etc/prometheus/rules/checkout-demo.yml
+
+      # 30 % errors fire CheckoutDemoHighErrorRate after `for: 1m`, 5 % never do; also latency and down.
+      - name: promtool test rules
+        run: >-
+          docker run --rm -v "$PWD/infra/prometheus:/etc/prometheus:ro" -w /etc/prometheus/tests
+          --entrypoint /bin/promtool "${{ steps.images.outputs.prometheus }}" test rules checkout-demo-test.yml
+
+      # A dummy token file, created for this check only (never a real token; the workflow has no secrets).
+      - name: amtool check-config
+        run: |
+          dummy="$RUNNER_TEMP/ingest-token"
+          printf 'dummy-token-for-ci' > "$dummy"
+          docker run --rm \
+            -v "$PWD/infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" \
+            -v "$dummy:/etc/alertmanager/secrets/ingest-token:ro" \
+            --entrypoint /bin/amtool "${{ steps.images.outputs.alertmanager }}" \
+            check-config /etc/alertmanager/alertmanager.yml
+          rm -f "$dummy"
 
   dashboard:
     name: Dashboard (React + Vite)
