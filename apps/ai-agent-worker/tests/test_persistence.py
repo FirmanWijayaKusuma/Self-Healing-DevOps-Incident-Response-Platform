@@ -27,7 +27,7 @@ from agent_worker.models import Severity
 from agent_worker.processor import PROCESSOR_NAME, InvestigationResult
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "core-api" / "src" / "main" / "resources" / "db" / "migration"
-LATEST_MIGRATION = 7
+LATEST_MIGRATION = 8
 
 
 def _docker_available() -> bool:

@@ -1,0 +1,405 @@
+/* Plain CSS, no framework. Colours meet WCAG AA contrast on white; focus is always visible. */
+:root {
+  --text: #1a1f2b;
+  --muted: #4d5566;
+  --border: #d3d8e2;
+  --bg: #ffffff;
+  --bg-soft: #f4f6fa;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --danger: #b91c1c;
+  --danger-hover: #991b1b;
+  --focus: #f59e0b;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 1.5rem 1rem 3rem;
+}
+
+main:focus {
+  outline: none;
+}
+
+h1 {
+  font-size: 1.6rem;
+  margin: 0 0 1rem;
+}
+
+h2 {
+  font-size: 1.25rem;
+  margin: 2rem 0 0.75rem;
+}
+
+h3 {
+  font-size: 1.05rem;
+  margin: 0 0 0.5rem;
+}
+
+h4 {
+  font-size: 1rem;
+  margin: 0.75rem 0 0.25rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+code,
+pre {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.875rem;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  left: -999px;
+  top: 0.5rem;
+  background: var(--bg);
+  padding: 0.5rem 1rem;
+  z-index: 10;
+}
+
+.skip-link:focus {
+  left: 0.5rem;
+}
+
+/* Top bar */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.topbar nav {
+  display: flex;
+  gap: 1.25rem;
+  align-items: center;
+}
+
+.topbar .brand {
+  font-weight: 700;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.user {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+/* Forms */
+label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+input[type='password'],
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  border: 1px solid #8a93a6;
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+  background: var(--bg);
+}
+
+textarea {
+  width: 100%;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 0.45rem 1rem;
+  background: var(--accent);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+button:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+button.secondary {
+  background: var(--bg);
+  color: var(--accent);
+}
+
+button.secondary:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+
+button.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+}
+
+.login {
+  max-width: 28rem;
+  margin-top: 4rem;
+}
+
+.login form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.login input {
+  width: 100%;
+}
+
+.filters {
+  display: flex;
+  gap: 1.5rem;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}
+
+.refreshed {
+  margin: 0 0 0 auto;
+  font-size: 0.875rem;
+}
+
+.segmented {
+  display: flex;
+  gap: 1.25rem;
+  border: none;
+  padding: 0;
+  margin: 0 0 1rem;
+  flex-wrap: wrap;
+}
+
+.segmented legend {
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.segmented label {
+  font-weight: 400;
+  display: flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+/* Messages */
+.error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.notice {
+  background: #eef2ff;
+  border-left: 4px solid var(--accent);
+  padding: 0.5rem 0.75rem;
+}
+
+/* Tables */
+.table-wrap {
+  overflow-x: auto;
+  margin-bottom: 1rem;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+th {
+  background: var(--bg-soft);
+  font-size: 0.875rem;
+}
+
+/* Badges: dark text on light fills (AA contrast) */
+.badge {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.badge-red {
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+.badge-orange {
+  background: #ffedd5;
+  color: #7c2d12;
+}
+
+.badge-yellow {
+  background: #fef9c3;
+  color: #713f12;
+}
+
+.badge-green {
+  background: #dcfce7;
+  color: #14532d;
+}
+
+.badge-blue {
+  background: #dbeafe;
+  color: #1e3a8a;
+}
+
+.badge-gray {
+  background: #e5e7eb;
+  color: #1f2937;
+}
+
+/* Detail page */
+.fields {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0;
+}
+
+.fields dt {
+  font-weight: 600;
+}
+
+.fields dd {
+  margin: 0;
+}
+
+.prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.json {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.25rem 0;
+}
+
+.cards {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 1rem;
+}
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+}
+
+.actions {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.decision {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+
+.timeline {
+  padding-left: 1.25rem;
+}
+
+.timeline li {
+  margin-bottom: 0.5rem;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1rem;
+  margin: 0 0 1rem;
+}
+
+.stats div {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+}
+
+.stats dt {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.stats dd {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.stats dd.muted {
+  font-size: 0.875rem;
+}

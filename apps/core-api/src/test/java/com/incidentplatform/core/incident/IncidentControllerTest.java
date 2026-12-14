@@ -12,6 +12,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.incidentplatform.core.security.WebMvcTestSecurity;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,27 @@ class IncidentControllerTest {
 
     @MockitoBean
     private IncidentService service;
+
+    @MockitoBean
+    private IncidentListQuery listQuery;
+
+    @Test
+    void listParsesItsParametersAndRejectsInvalidOnes() throws Exception {
+        when(listQuery.find(any())).thenReturn(new IncidentPage(List.of(), null));
+
+        mockMvc.perform(get("/api/v1/incidents").param("severity", "high").param("investigationStatus", "pending"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.nextCursor").isEmpty());
+        verify(listQuery).find(new IncidentListQuery.Criteria(20, null, IncidentSeverity.HIGH, null,
+                IncidentListQuery.InvestigationFilter.PENDING));
+
+        mockMvc.perform(get("/api/v1/incidents").param("limit", "101"))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string("Content-Type", MediaType.APPLICATION_PROBLEM_JSON_VALUE))
+                .andExpect(jsonPath("$.title").value("Invalid query"))
+                .andExpect(jsonPath("$.detail").value("limit must be a whole number from 1 to 100"));
+    }
 
     @Test
     void createReturns201WithLocationAndBody() throws Exception {

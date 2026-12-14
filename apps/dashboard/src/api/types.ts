@@ -1,0 +1,154 @@
+// Response types of the core-api endpoints the dashboard uses. Instants are ISO-8601 strings.
+
+export type Role = 'VIEWER' | 'INGEST' | 'APPROVER' | 'ADMIN'
+export type Severity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
+export type IncidentStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED'
+export type InvestigationStatus = 'COMPLETED' | 'FAILED'
+export type InvestigationFilter = InvestigationStatus | 'PENDING'
+export type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH'
+export type ProposalStatus = 'PROPOSED' | 'APPROVED' | 'REJECTED' | 'EXPIRED'
+export type ExecutionStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+
+/** A JSON value as stored in jsonb columns (raw payload, parameters, details, results). */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
+export type JsonObject = { [key: string]: JsonValue }
+
+export interface Me {
+  username: string
+  role: Role
+}
+
+export interface InvestigationHeadline {
+  status: InvestigationStatus
+  priority: string | null
+  category: string | null
+  processorVersion: string
+}
+
+export interface IncidentListItem {
+  id: string
+  source: string
+  serviceName: string
+  severity: Severity
+  title: string
+  createdAt: string
+  investigation: InvestigationHeadline | null
+  pendingProposals: number
+}
+
+export interface IncidentPage {
+  items: IncidentListItem[]
+  nextCursor: string | null
+}
+
+export interface Incident {
+  id: string
+  source: string
+  serviceName: string
+  severity: Severity
+  title: string
+  rawPayload: JsonObject
+  status: IncidentStatus
+  createdAt: string
+}
+
+export interface Investigation {
+  id: string
+  incidentId: string
+  eventId: string
+  status: InvestigationStatus
+  summary: string | null
+  rootCause: string | null
+  confidence: number | null
+  recommendedActions: string[] | null
+  priority: string | null
+  category: string | null
+  processorVersion: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface RemediationProposal {
+  id: string
+  incidentId: string
+  investigationId: string
+  actionType: string
+  parameters: JsonObject
+  riskLevel: RiskLevel
+  rationale: string
+  status: ProposalStatus
+  decidedBy: string | null
+  decisionReason: string | null
+  decidedAt: string | null
+  expiresAt: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface RemediationExecution {
+  id: string
+  proposalId: string
+  eventId: string
+  status: ExecutionStatus
+  executor: string
+  result: JsonObject | null
+  error: string | null
+  startedAt: string
+  finishedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AuditLogEntry {
+  id: number
+  incidentId: string | null
+  entityType: string
+  entityId: string
+  action: string
+  actor: string
+  details: JsonObject
+  createdAt: string
+}
+
+export interface UsageTokens {
+  prompt: number
+  cachedPrompt: number
+  completion: number
+  total: number
+}
+
+export interface UsageLatency {
+  avg: number | null
+  p95: number | null
+}
+
+export interface ModelUsage {
+  provider: string
+  model: string
+  requests: number
+  requestsByOutcome: Record<string, number>
+  tokens: UsageTokens
+  latencyMs: UsageLatency
+  estimatedCostUsd: number | null
+}
+
+export interface AiUsageSummary {
+  from: string
+  to: string
+  totalRequests: number
+  requestsByOutcome: Record<string, number>
+  tokens: UsageTokens
+  latencyMs: UsageLatency
+  estimatedCostUsd: number | null
+  requestsWithCostEstimate: number
+  byModel: ModelUsage[]
+}
+
+/** RFC 9457 problem detail, the error body of every core-api error. */
+export interface Problem {
+  type?: string
+  title?: string
+  status?: number
+  detail?: string
+  instance?: string
+}

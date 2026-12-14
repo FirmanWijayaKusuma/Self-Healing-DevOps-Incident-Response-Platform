@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the architecture as implemented (Task 001–006). Planned slices are marked as
+This document describes the architecture as implemented (Task 001–007). Planned slices are marked as
 such.
 
 ## Current flow
@@ -32,6 +32,11 @@ Approve                         POST /api/v1/remediations/{id}/approve (human de
 refused / invalid events     -> remediation.approved.dead-letter stream
 
 Every /api/v1 request      -> Authorization: Bearer <API token> (SHA-256 lookup in api_tokens, role check)
+
+Browser                    -> dashboard (nginx, Compose profile "ui", 127.0.0.1:3000)
+                              static React app; /api/ proxied to core-api:8080 (same origin, no CORS)
+                              reads incidents, investigations, proposals, executions, audit log, AI usage;
+                              approve / reject for APPROVER and ADMIN
 ```
 
 | Component | Role |
@@ -40,15 +45,19 @@ Every /api/v1 request      -> Authorization: Bearer <API token> (SHA-256 lookup 
 | PostgreSQL | System of record for incidents, the transactional outbox (`outbox_events`), and investigations (`investigations`). Schema managed by Flyway in core-api |
 | Redis Streams | Event transport. One stream per event type: `incident.created`, `remediation.approved` |
 | Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals with the **simulated** executor and is the only writer of `remediation_executions` |
+| Dashboard (optional) | React + Vite + TypeScript single-page app in `apps/dashboard`, served by nginx (non-root) in Compose profile `ui`. A client of the core-api only: it holds no data and no secret of its own, and calls the API with the user's API token |
 | LiteLLM gateway (optional) | OpenAI-compatible proxy in front of the DeepSeek and Gemini APIs (`ghcr.io/berriai/litellm`, profile `ai`). Holds `DEEPSEEK_API_KEY` and `GEMINI_API_KEY`; the worker authenticates with `LITELLM_MASTER_KEY` |
 
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
-profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V7, healthcheck
+profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V8, healthcheck
 `GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
 opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
-healthy (`depends_on … required: false`, so the `worker` profile alone does not need it).
+healthy (`depends_on … required: false`, so the `worker` profile alone does not need it). The
+profile `ui` starts core-api and the dashboard (core-api belongs to both `worker` and `ui`); the dashboard
+waits for core-api healthy, has its own healthcheck (`/healthz`) and publishes `127.0.0.1:${DASHBOARD_PORT:-3000}`
+only.
 
 ### Health semantics
 
@@ -79,7 +88,10 @@ authorization"): 401 without a valid token, 403 with the wrong role.
 
 - `GET /actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness` (public; see Health
   semantics)
+- `GET /api/v1/me` (every role, INGEST too): `{"username", "role"}` of the token's user. The dashboard
+  uses it to check a token at login and to decide whether to show approve / reject.
 - `POST /api/v1/incidents`
+- `GET /api/v1/incidents` (list, newest first; see "Incident list" below)
 - `GET /api/v1/incidents/{id}`
 - `GET /api/v1/incidents/{id}/investigation`
   - `200` with the investigation;
@@ -96,6 +108,32 @@ authorization"): 401 without a valid token, 403 with the wrong role.
     any more, expired, or (approve) no longer valid for the catalog.
   - `GET /api/v1/remediations/{id}/execution` (read-only): 200 with the execution; 404 `Remediation
     execution not found` while the worker has not stored one; 404 `Remediation proposal not found`.
+
+### Incident list
+
+`GET /api/v1/incidents?limit=&cursor=&severity=&serviceName=&investigationStatus=` returns
+`{"items": [...], "nextCursor": "..." | null}`.
+
+- **Keyset pagination** on `created_at DESC, id DESC`: the next page is `(created_at, id) < (cursor)`.
+  Unlike offset paging, inserts between two requests do not shift a page, so a client that follows
+  `nextCursor` sees no duplicates and no gaps; new incidents appear on the next first-page load. `id`
+  breaks ties between equal timestamps. The query fetches `limit + 1` rows to know whether a next page
+  exists, so the last full page has `nextCursor: null`.
+- **Cursor**: base64url (no padding) of `<created_at ISO-8601>|<id>`. Opaque to clients, but not
+  secret or signed: it only says where to continue, and a forged cursor can reach nothing the caller
+  could not list anyway. A malformed one is a 400.
+- **One query**, no N+1: `incidents` LEFT JOIN `investigations` (unique per incident) for the headline
+  (`status`, `priority`, `category`, `processorVersion`), and a correlated count of proposals with
+  `status = 'PROPOSED' AND expires_at > now()` (uses the proposals' `incident_id` index). Expired
+  proposals that were never decided are therefore not "pending", even though their stored status is
+  still PROPOSED (expiry is applied lazily on a decision attempt).
+- **Filters**: `severity`, `serviceName` (exact match, 1..200 characters), `investigationStatus`
+  (`COMPLETED`, `FAILED`, or `PENDING` = no investigation row yet). Enum values are case-insensitive.
+- **Validation**: `limit` 1..100 (default 20), unknown enum values, a bad cursor → 400 problem detail
+  titled `Invalid query`, without echoing the input.
+- **Indexes (Flyway V8)**: `(created_at DESC, id DESC)` for the unfiltered list and
+  `(service_name, created_at DESC, id DESC)` for the service filter. Severity and investigation filters
+  scan the first index; at this scale a separate index per filter is not worth the write cost.
 
 ## Data
 
@@ -730,6 +768,7 @@ role below it. INGEST is separate.
 | `GET /actuator/health/liveness`, `/readiness` | everyone |
 | `GET /actuator/health` | everyone (status only); components and details: ADMIN |
 | `POST /api/v1/incidents` | INGEST, ADMIN |
+| `GET /api/v1/me` | every authenticated role, INGEST included (explicit exception, matched before the next rule) |
 | `GET /api/v1/**` | VIEWER, APPROVER, ADMIN (not INGEST) |
 | `POST /api/v1/remediations/{id}/approve`, `/reject` | APPROVER, ADMIN |
 | anything else | nobody (`denyAll`) |
@@ -761,6 +800,49 @@ keeps the change local:
 - `api_users` / `api_tokens` can stay for machine clients or be dropped once every client uses the IdP.
   The audit trail is unaffected, because `actor` is a plain username.
 
+## Dashboard
+
+`apps/dashboard` (Task 007) is a React 19 + Vite + TypeScript (strict) single-page app with no UI
+library and no router library. It is a pure API client: every request goes through one module
+(`src/api/client.ts`) that adds `Authorization: Bearer <token>`, uses same-origin URLs, sends no cookies
+and turns problem details into typed errors. Every response has a TypeScript type; `any` is a lint error.
+
+**Token handling.** The user pastes an API token from `create-token` into a password field. The app calls
+`GET /api/v1/me` with it and stores it only after a 200, in `sessionStorage` (one tab, gone when the tab
+closes). It never goes into the URL, `localStorage`, a cookie or a log (`console` is a lint error). Sign
+out removes it. A 401 from any call removes it and shows the login page with a "session ended" notice;
+this covers revoked and expired tokens. `sessionStorage` is readable by script on the page, so the
+defence against token theft is that no foreign script can run: see the CSP below. An HttpOnly cookie
+session would need a backend session and CSRF protection, which the stateless API does not have.
+
+**Untrusted text.** Incident titles and payloads come from alert sources, and investigation text from an
+AI model, so all of it is rendered as React text nodes. `dangerouslySetInnerHTML`, `innerHTML` and
+`localStorage` are banned by lint rules, and tests check that HTML from the API appears as literal text.
+
+**Behaviour.**
+- The incident list follows `nextCursor` ("Load more") and refreshes every 15 s only while the tab is
+  visible (Page Visibility API); a hidden tab makes no requests. A refresh reloads as many rows as are
+  shown (max 100), and a generation counter drops responses for outdated filters.
+- Approve and reject are shown only when `/me` returns APPROVER or ADMIN; the server still enforces the
+  role. Both need a confirmation step. The UI requires a reason for reject and for approving a HIGH-risk
+  action (the same rule as the server, which stays authoritative). 400, 403 and 409 get specific messages;
+  after a 409 the page reloads the proposal's current state.
+- After an approval the page polls `GET /api/v1/remediations/{id}/execution` every 2 s until it is
+  SUCCEEDED or FAILED, for at most 60 s.
+- The AI cost page calls `/api/v1/ai-usage/summary` for the last 24 hours, 7 days or 31 days.
+
+**Serving.** A multi-stage Dockerfile builds with Node (latest LTS) and copies `dist/` into
+`nginxinc/nginx-unprivileged` (uid 101, port 8080; static files owned by root, read-only to nginx).
+nginx serves the files, proxies `/api/` to `core-api:8080` (cookies stripped), falls back to
+`index.html` for client routes and answers `/healthz` for the Compose healthcheck. Hashed assets are
+cached for a year and `index.html` is not cached. Headers on every response:
+`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
+font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self';
+frame-ancestors 'none'` (no inline script or style; the build inlines no assets),
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+`Cross-Origin-Opener-Policy: same-origin` and a restrictive `Permissions-Policy`. The access log format
+contains no request headers (so no `Authorization`) and the path without the query string.
+
 ## Roadmap
 
 ### Next steps
@@ -778,7 +860,10 @@ keeps the change local:
   executor would need per-action idempotency keys at the target and a review flow for `interrupted`
   executions.
 - Authentication: OAuth 2.0 / OIDC (Keycloak or another IdP) as described in "Authentication and
-  authorization"; until then tokens are managed with the core-api CLI.
+  authorization"; until then tokens are managed with the core-api CLI. With an IdP the dashboard would
+  sign in with authorization code + PKCE instead of a pasted token.
+- Dashboard: an end-to-end test (Playwright) against the real stack in CI, and live updates
+  (server-sent events) instead of 15 s polling.
   Databases with approvals from before Task 005b need one `python -m agent_worker.enqueue_approved
   --apply` (dry-run first). A periodic job could mark expired proposals; today that happens lazily on the
   next decision attempt.

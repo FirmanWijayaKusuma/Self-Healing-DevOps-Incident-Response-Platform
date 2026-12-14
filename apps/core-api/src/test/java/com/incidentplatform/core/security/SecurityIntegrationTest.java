@@ -70,6 +70,7 @@ class SecurityIntegrationTest {
     /** Endpoints of the matrix and the roles allowed on each (written out, not derived from SecurityConfig). */
     enum Endpoint {
         CREATE_INCIDENT(201, EnumSet.of(ApiRole.INGEST, ApiRole.ADMIN)),
+        LIST_INCIDENTS(200, readers()),
         GET_INCIDENT(200, readers()),
         GET_INVESTIGATION(200, readers()),
         LIST_REMEDIATIONS(200, readers()),
@@ -77,7 +78,8 @@ class SecurityIntegrationTest {
         GET_EXECUTION(200, readers()),
         GET_AI_USAGE(200, readers()),
         APPROVE(200, EnumSet.of(ApiRole.APPROVER, ApiRole.ADMIN)),
-        REJECT(200, EnumSet.of(ApiRole.APPROVER, ApiRole.ADMIN));
+        REJECT(200, EnumSet.of(ApiRole.APPROVER, ApiRole.ADMIN)),
+        GET_ME(200, EnumSet.allOf(ApiRole.class));
 
         final int allowedStatus;
         final Set<ApiRole> allowed;
@@ -151,6 +153,7 @@ class SecurityIntegrationTest {
         return switch (endpoint) {
             case CREATE_INCIDENT -> post("/api/v1/incidents").contentType(MediaType.APPLICATION_JSON)
                     .content(INCIDENT_BODY);
+            case LIST_INCIDENTS -> get("/api/v1/incidents").param("limit", "5");
             case GET_INCIDENT -> get("/api/v1/incidents/{id}", incidentId);
             case GET_INVESTIGATION -> get("/api/v1/incidents/{id}/investigation", incidentId);
             case LIST_REMEDIATIONS -> get("/api/v1/incidents/{id}/remediations", incidentId);
@@ -160,6 +163,7 @@ class SecurityIntegrationTest {
             case APPROVE -> post("/api/v1/remediations/{id}/approve", proposal());
             case REJECT -> post("/api/v1/remediations/{id}/reject", proposal())
                     .contentType(MediaType.APPLICATION_JSON).content("{\"reason\":\"not now\"}");
+            case GET_ME -> get("/api/v1/me");
         };
     }
 
@@ -178,7 +182,7 @@ class SecurityIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"GET_INCIDENT", "CREATE_INCIDENT", "APPROVE", "GET_AI_USAGE"})
+    @ValueSource(strings = {"GET_INCIDENT", "CREATE_INCIDENT", "APPROVE", "GET_AI_USAGE", "LIST_INCIDENTS", "GET_ME"})
     void missingTokenIs401(String endpoint) throws Exception {
         mvc.perform(request(Endpoint.valueOf(endpoint)))
                 .andExpect(status().isUnauthorized())
@@ -220,6 +224,16 @@ class SecurityIntegrationTest {
         // The same tokens worked before they were revoked / expired / deactivated: re-enable one to prove it.
         jdbc.update("UPDATE api_users SET active = true, updated_at = now() WHERE username = 'sec-inactive'");
         mvc.perform(get(uri).header(HttpHeaders.AUTHORIZATION, "Bearer " + inactive)).andExpect(status().isOk());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"VIEWER", "INGEST", "APPROVER", "ADMIN"})
+    void meReturnsTheTokenUserForEveryRole(String roleName) throws Exception {
+        ApiRole role = ApiRole.valueOf(roleName);
+        mvc.perform(get("/api/v1/me").header(HttpHeaders.AUTHORIZATION, bearer(role)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value(username(role)))
+                .andExpect(jsonPath("$.role").value(roleName));
     }
 
     @Test

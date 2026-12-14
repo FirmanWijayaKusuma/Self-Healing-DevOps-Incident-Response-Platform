@@ -1,5 +1,111 @@
 # Claude Code Report
 
+## Task 007: web dashboard and the two read endpoints it needs
+
+Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested in the browser against the real local stack (see section 4). Docker Desktop was running; all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. No token was created in the local database, and no token or secret value appears in this report (the dashboard tests use obviously fake strings). The tokens for the browser smoke test were created and revoked by the user, outside this task.
+
+### 1. Change
+
+**core-api (read-only, Task 006 access matrix):**
+
+- **`GET /api/v1/incidents`** (`IncidentListQuery`, `IncidentCursor`, `IncidentPage`, `InvalidIncidentQueryException`, `IncidentController`):
+  - Keyset pagination on `created_at DESC, id DESC`. The condition is `(created_at, id) < (cursor)`, and the query fetches `limit + 1` rows to decide on `nextCursor`.
+  - The cursor is base64url (no padding) of `<instant>|<uuid>`. It is decoded strictly: length cap, exact UUID round-trip, otherwise 400.
+  - `limit` 1..100, default 20. Filters: `severity`, `serviceName` (exact, 1..200 chars), `investigationStatus` `COMPLETED|FAILED|PENDING` (PENDING = no investigation row). Enums are case-insensitive.
+  - One SQL statement: LEFT JOIN `investigations` for the headline `{status, priority, category, processorVersion}`, plus a correlated count of `PROPOSED` proposals with `expires_at > now()`. No N+1.
+  - Invalid parameters → 400 problem detail `Invalid query`.
+- **Flyway V8** (`V8__index_incident_list.sql`, V1..V7 unchanged): `incidents (created_at DESC, id DESC)` and `incidents (service_name, created_at DESC, id DESC)`.
+- **`GET /api/v1/me`** (`MeController`) → `{username, role}`. In `SecurityConfig` it is an explicit `authenticated()` rule placed before `GET /api/v1/**`, so INGEST may call it too. Every other contract is unchanged.
+
+**`apps/dashboard` (new):**
+
+- **Stack:** React 19 + Vite 8 + TypeScript 6 in strict mode (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`). No UI library and no router library: a 60-line history router. Plain CSS.
+- **Pages:**
+  - Login: a password field, checked via `/me`.
+  - Incident list: filters, "Load more" with `nextCursor`, a pending-proposals badge, and a 15 s refresh that runs only while the tab is visible.
+  - Incident detail: the incident, the investigation, proposals with risk and status, the execution for APPROVED proposals, the audit timeline and the raw payload.
+  - Approve / reject: only for APPROVER/ADMIN, with a confirmation step. The reason is required for reject and for a HIGH approve. 400/403/409 have specific messages. After an approval the page polls the execution every 2 s, for at most 60 s.
+  - AI cost: 24 h / 7 d / 31 d.
+- **One API client** (`src/api/client.ts`) adds the bearer header, sends no cookies, and maps problem details to `ApiError`. All responses are typed in `src/api/types.ts` and `any` is a lint error.
+- **Token:** kept in `sessionStorage` only. Sign out deletes it. Any 401 deletes it and returns to the login page with a notice.
+- **Lint guards:** `dangerouslySetInnerHTML`, `.innerHTML`, `localStorage` and `console` are lint errors.
+- **Docker:** multi-stage `node:26-alpine` → `nginxinc/nginx-unprivileged:1.30-alpine` (uid 101). nginx:
+  - Proxies `/api/` to `core-api:8080` and falls back to `index.html` for client routes.
+  - Serves `/healthz`.
+  - Sends a strict CSP (`'self'` only, no inline script or style), `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, COOP and Permissions-Policy.
+  - Uses an access-log format with no headers and no query string.
+- **Compose:** service `dashboard` in profile `ui`, on `127.0.0.1:${DASHBOARD_PORT:-3000}`. It waits for core-api to be healthy and has a wget healthcheck on `/healthz`. core-api is now in profiles `worker` and `ui`. `DASHBOARD_PORT=3000` was added to `infra/.env.example`; the three API keys there stay empty.
+- **CI:**
+  - New `dashboard` job: Node `lts/*` with the npm cache, then `npm ci`, lint, typecheck, test and build.
+  - The `compose` job validates all profiles and checks that `ui` = `core-api dashboard postgres redis` with the dashboard port on 127.0.0.1.
+  - The Java report check now expects `SecurityIntegrationTest=62` and `IncidentListIntegrationTest=17`.
+
+### 2. Files
+
+- **Modified:** `.github/workflows/ci.yml`, `README.md`, `docs/architecture.md`, `work/claude-report.md`, `infra/docker-compose.yml`, `infra/.env.example`, `apps/ai-agent-worker/tests/test_persistence.py` (`LATEST_MIGRATION = 8`), `IncidentController.java`, `SecurityConfig.java`, `IncidentControllerTest.java`, `SecurityIntegrationTest.java`.
+- **New (core-api):** `IncidentCursor.java`, `IncidentListQuery.java`, `IncidentPage.java`, `InvalidIncidentQueryException.java`, `security/MeController.java`, `db/migration/V8__index_incident_list.sql`, `IncidentListIntegrationTest.java`.
+- **New (`apps/dashboard/`):**
+  - Config and build: `package.json`, `package-lock.json`, `tsconfig.json`, `tsconfig.node.json`, `vite.config.ts`, `eslint.config.js`, `index.html`, `.gitignore`, `.dockerignore`, `Dockerfile`, `nginx.conf`.
+  - Source: `src/` with `api/`, `auth/`, `components/`, `pages/`, `router.tsx`, `useVisibleInterval.ts`, `App.tsx`, `main.tsx` and `styles.css`.
+  - Tests: `src/test/` (MSW fake API, setup, 4 test files).
+
+### 3. Validation
+
+| Check | Result |
+|-------|--------|
+| `docker compose -f infra/docker-compose.yml config -q` | OK (default services still `postgres redis`) |
+| `docker compose ... --profile worker --profile ai --profile ui config -q` | OK; profile `ui` = `core-api dashboard postgres redis`, dashboard port `127.0.0.1:3000` |
+| `cd apps/core-api && mvn -B test` | **219 tests, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESS (was 187: +17 list integration, +14 security matrix/`/me`, +1 controller) |
+| Report check with the CI `--expect` values | OK; `IncidentListIntegrationTest` 17, `SecurityIntegrationTest` 62 |
+| `cd apps/ai-agent-worker && .venv/Scripts/python -m pytest` | **560 passed** (V8 applied by the persistence tests) |
+| `cd apps/dashboard && npm ci && npm run lint && npm run typecheck && npm test && npm run build` | OK. 0 lint warnings; **25/25 tests** (4 files); build 244 kB JS (76 kB gzip), `dist/index.html` without inline script |
+| `docker compose -f infra/docker-compose.yml --profile ui build dashboard` | OK (`incident-platform-dashboard:latest`) |
+| Image smoke test (standalone container, no stack, no token) | uid 101; all security headers on `/` and on assets; deep link → `index.html`; `/healthz` and the healthcheck command OK; a fake `Authorization` header did not appear in the access log; static files not writable by nginx |
+
+### 4. Browser smoke test (real local stack)
+
+Run by the user in a browser against the real local stack: DeepSeek through LiteLLM, core-api, the worker and the dashboard. No token or token prefix is recorded here.
+
+| # | Check | Result |
+|---|-------|--------|
+| 1 | Sign in with an ADMIN token | OK; `/me` shows the user `firman` with role ADMIN |
+| 2 | Incident list | OK; newest first, pending-proposal badges correct, auto-refresh running |
+| 3 | Incident detail | OK; investigation (summary, root cause, confidence, recommended actions) and proposals shown; AI text rendered as plain text |
+| 4 | Reject `ROLLBACK_DEPLOYMENT` (HIGH) | OK; without a reason the UI refuses. With a reason → REJECTED, decided by `firman`, no execution result |
+| 5 | Approve LOW / MEDIUM proposals | OK; the execution result SUCCEEDED appears without reloading |
+| 6 | Revoke the ADMIN token while signed in | OK; the dashboard returns to the login page |
+| 7 | AI cost page | OK; the summary is shown |
+
+All 7 checks passed. This closes the "end-to-end run not done" item below.
+
+### 5. Design decisions
+
+- **Keyset, not offset.** Inserts between two requests do not shift pages, so following `nextCursor` gives no duplicates or gaps (tested with tied timestamps and an insert mid-way). `id` breaks ties.
+  - The test compares ids as strings, because PostgreSQL orders `uuid` bytewise, unlike Java's `UUID.compareTo`.
+- **The cursor is opaque but not signed.** It only marks a position. A forged cursor cannot reach rows the caller could not list anyway, so an HMAC would add a key to manage for no gain.
+- **`pendingProposals` uses `expires_at > now()`.** Expiry is applied lazily, on a decision attempt, so expired proposals can still have status PROPOSED in the table.
+- **Two indexes only.** Severity and investigation filters scan the `(created_at, id)` index. At this scale a separate index per filter would cost more on writes than it saves.
+- **`/me` is its own rule before `GET /api/v1/**`.** INGEST can call it without being able to read anything else. The security matrix test covers it for all four roles.
+- **Token in `sessionStorage`.** It is per-tab and gone when the tab closes. An HttpOnly cookie would need a server session and CSRF protection, which the stateless API deliberately does not have. Protection against XSS comes from React text rendering, the lint bans and a CSP that allows no inline or foreign script.
+- **Same-origin proxy.** nginx proxies `/api/` to core-api, so core-api needs no CORS configuration and the CSP can use `connect-src 'self'`.
+- **The login check passes the token explicitly.** A wrong token at login gives "This token is not valid" and does not trigger the global "session ended" handler.
+- **The approve-reason rule is duplicated in the UI on purpose.** It gives clearer feedback. The server stays authoritative, and the 400 message is still shown if the rules ever drift.
+- **npm scripts call `node node_modules/<tool>/...` directly.** The repository path contains `&`, which breaks npm's `.bin` cmd shims on Windows. CI (Linux) works either way.
+- **Version pins:**
+  - TypeScript `~6.0`: typescript-eslint does not support 7 yet.
+  - jsdom 29: jsdom 30+ needs Node ≥ 22.22, and the local Node is 22.20.
+  - Node `lts/*` in CI and `node:26-alpine` in Docker; `engines` allows 22.13+ and 24+.
+
+### 6. Blockers and follow-ups
+
+- **No blockers.**
+- **End-to-end run against the real core-api:** not possible during implementation, because no token could be created. It was done afterwards by the user (section 4, 7/7). A VIEWER sign-in was not part of it; the missing buttons for VIEWER are covered by the dashboard tests and the 403 by the Java security matrix.
+- **Token hygiene** (added to the README): never print a token. Copy it with `Set-Clipboard`, then overwrite the clipboard with `" "`. If a token was exposed, revoke it and create a new one.
+- **Follow-ups:**
+  - a Playwright e2e job against the Compose stack;
+  - server-sent events instead of 15 s polling;
+  - OIDC (authorization code + PKCE) once an IdP exists.
+
 ## Task 006: per-user API token authentication in core-api (Spring Security)
 
 Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested on the local stack (11/11 checks). Docker Desktop was running and all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. The local stack's database was not written: the CLI smoke test used a throwaway PostgreSQL container. No token or secret value appears in this report.

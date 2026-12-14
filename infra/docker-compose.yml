@@ -39,8 +39,9 @@ services:
   # manually started core-api. Healthy = /actuator/health/readiness UP (PostgreSQL reachable, app ready).
   # Redis is not part of readiness: the outbox keeps events and retries while Redis is down.
   # /actuator/health stays the full diagnostic view (includes Redis).
+  # Also part of profile "ui": the dashboard proxies /api/ to it.
   core-api:
-    profiles: ["worker"]
+    profiles: ["worker", "ui"]
     build:
       context: ../apps/core-api
     environment:
@@ -162,6 +163,26 @@ services:
       timeout: 5s
       retries: 6
       start_period: 30s
+    restart: unless-stopped
+
+  # Opt-in (profile "ui"): the web dashboard (apps/dashboard). nginx as a non-root user serves the static build and
+  # proxies /api/ to core-api (same origin, so the browser sends the API token only there). Loopback only.
+  # `--profile ui` alone starts postgres, redis, core-api and dashboard; add `--profile worker` for investigations.
+  dashboard:
+    profiles: ["ui"]
+    build:
+      context: ../apps/dashboard
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-3000}:8080"
+    depends_on:
+      core-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

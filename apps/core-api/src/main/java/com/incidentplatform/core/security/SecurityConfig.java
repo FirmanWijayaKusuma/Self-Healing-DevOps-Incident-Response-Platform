@@ -23,6 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
  *       ({@code management.endpoint.health.show-components/show-details: when-authorized, roles: ADMIN});</li>
  *   <li>{@code POST /api/v1/incidents}: INGEST or ADMIN;</li>
  *   <li>{@code POST /api/v1/remediations/{id}/approve} and {@code /reject}: APPROVER (or ADMIN);</li>
+ *   <li>{@code GET /api/v1/me}: every authenticated role, INGEST included (explicit exception);</li>
  *   <li>{@code GET /api/v1/**}: VIEWER (or APPROVER, ADMIN); INGEST may not read;</li>
  *   <li>everything else: denied (default deny).</li>
  * </ul>
@@ -55,6 +56,8 @@ public class SecurityConfig {
                                 ApiRole.INGEST.name(), ApiRole.ADMIN.name())
                         .requestMatchers(HttpMethod.POST, "/api/v1/remediations/*/approve",
                                 "/api/v1/remediations/*/reject").hasRole(ApiRole.APPROVER.name())
+                        // Exception to the GET rule below: every authenticated role (INGEST too) may ask who it is.
+                        .requestMatchers(HttpMethod.GET, "/api/v1/me").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/v1/**").hasRole(ApiRole.VIEWER.name())
                         .anyRequest().denyAll());
         return http.build();

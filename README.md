@@ -17,19 +17,21 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V7 in src/main/resources/db/migration)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V8 in src/main/resources/db/migration)
 apps/ai-agent-worker/     Python Redis Streams consumers: investigations and simulated remediation execution (see its README)
+apps/dashboard/           Web dashboard: React + Vite + TypeScript, served by nginx (see "Dashboard")
 infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
-                          LiteLLM gateway under profile "ai"
+                          LiteLLM gateway under profile "ai"; core-api + dashboard under profile "ui"
 infra/litellm/config.yaml LiteLLM gateway config (routes gemini/*; secrets come from the environment)
 infra/.env.example        Environment variables shared by Compose and core-api (placeholders only, no secrets)
-.github/workflows/ci.yml  CI: Compose validation, Java tests, Python tests (see "CI")
+.github/workflows/ci.yml  CI: Compose validation, Java tests, Python tests, dashboard checks (see "CI")
 ```
 
 ## Prerequisites
 
 - JDK 25, Maven 3.9+
 - Python 3.12+ (for the worker)
+- Node.js 22.13+ or 24+ (for dashboard development only; CI and the Docker build use the latest LTS)
 - Docker (for local PostgreSQL/Redis and for the Testcontainers integration tests)
 
 ## Run locally
@@ -42,7 +44,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V7, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V8, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -135,6 +137,70 @@ Invoke-RestMethod 'http://localhost:8080/api/v1/incidents/<incident-id>' -Header
 ```
 
 The examples below assume `TOKEN` (curl) or `$headers` (PowerShell) is set this way.
+
+### Dashboard (web UI)
+
+`apps/dashboard` is a small React + Vite + TypeScript app (strict mode, no UI library). It shows:
+
+- **Incidents**: a table with severity and investigation filters, "Load more" pagination and a badge with
+  the pending proposals. It refreshes every 15 s while the tab is visible.
+- **Incident detail**:
+  - the incident and its investigation (summary, root cause, confidence, recommended actions, processor);
+  - the remediation proposals with risk and status, and the execution result of approved ones;
+  - the audit-log timeline.
+- **Approve / reject**: only shown for APPROVER and ADMIN tokens. Each decision has a confirmation step.
+  A reason is required to reject and to approve a HIGH-risk action. After an approval the page follows the
+  simulated execution until it succeeds or fails (at most 60 s).
+- **AI cost**: the `/api/v1/ai-usage/summary` figures for the last 24 hours, 7 days or 31 days.
+
+Run it with Docker (profile `ui` starts PostgreSQL, Redis, core-api and the dashboard; add `--profile worker`
+for investigations and executions):
+
+```sh
+docker compose -f infra/docker-compose.yml --profile ui --profile worker up -d --build --wait
+# then open http://localhost:3000 (bound to 127.0.0.1 only; change the port with DASHBOARD_PORT)
+```
+
+**Sign in** with an API token from `create-token` (see [API tokens](#api-tokens-authentication)).
+VIEWER tokens can read everything; APPROVER or ADMIN tokens also see the approve / reject buttons. An
+INGEST token can sign in but cannot read incidents.
+
+> **Keep the token off the screen.** Do not print it (`Write-Host`, `echo`, or a bare `$token` line).
+> In PowerShell, copy it to the clipboard, paste it into the login field, then overwrite the clipboard:
+>
+> ```powershell
+> Set-Clipboard -Value $token   # paste into "API token" and sign in
+> Set-Clipboard -Value " "      # clear it (PowerShell 5.1 refuses an empty string)
+> ```
+>
+> If the token was shown anywhere (terminal, screen share, screenshot, chat), revoke it right away with
+> `revoke-token` and create a new one with `create-token`.
+
+The dashboard checks the token with `GET /api/v1/me`. It keeps the token in `sessionStorage` for that tab
+only: never in the URL, `localStorage`, a cookie or the console. "Sign out" removes it, and any 401 removes
+it and returns to the login page.
+
+Every text from the API is rendered as plain text. Titles, summaries and payloads come from alert sources
+and AI models, so the app never uses `dangerouslySetInnerHTML`; a lint rule forbids it.
+
+The container is nginx running as a non-root user. It serves the static build and proxies `/api/` to
+`core-api:8080`, so the API is on the same origin and no CORS is needed. Unknown paths fall back to
+`index.html`. It sends a strict Content-Security-Policy (`'self'` only, no inline scripts or styles),
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`. Its access
+log holds method, path, status and timing only: no headers, no query string.
+
+Development without Docker (core-api on `localhost:8080`; Vite proxies `/api` to it):
+
+```sh
+cd apps/dashboard
+npm ci
+npm run dev        # http://localhost:5173
+npm run lint && npm run typecheck && npm test && npm run build
+```
+
+The npm scripts call each tool with `node node_modules/<tool>/...` instead of the `node_modules/.bin`
+shims. On Windows, npm runs scripts through `cmd.exe`, and the shims break on a project path that
+contains `&` (like this repository's folder name).
 
 ### AI processing with DeepSeek or Gemini (opt-in)
 
@@ -357,7 +423,9 @@ Every endpoint except the health ones needs `Authorization: Bearer <token>`: 401
 | GET    | `/actuator/health`         | public | Overall status (`UP`/`DOWN`, 503 if any component is down). Components (db, redis, diskSpace, …) and details only with an ADMIN token |
 | GET    | `/actuator/health/liveness` | public | Process alive; no external dependency |
 | GET    | `/actuator/health/readiness` | public | Ready to serve: PostgreSQL + app state. **Redis is not required** (Compose healthcheck) |
+| GET    | `/api/v1/me`               | every role (INGEST too) | `{"username", "role"}` of the token's user |
 | POST   | `/api/v1/incidents`        | INGEST, ADMIN | 201 + `Location`; 400 problem+json on invalid input   |
+| GET    | `/api/v1/incidents?limit=&cursor=&severity=&serviceName=&investigationStatus=` | VIEWER, APPROVER, ADMIN | Newest first: `{"items": [...], "nextCursor"}`. Keyset pagination on `(createdAt, id)`: pass `nextCursor` back as `cursor` (opaque; null on the last page). `limit` 1..100 (default 20); filters `severity`, `serviceName` (exact) and `investigationStatus` (`COMPLETED`, `FAILED`, `PENDING` = no investigation yet). Each item: `id`, `source`, `serviceName`, `severity`, `title`, `createdAt`, `investigation` (`status`, `priority`, `category`, `processorVersion`, or null) and `pendingProposals` (PROPOSED and not expired). 400 `Invalid query` for a bad parameter or cursor |
 | GET    | `/api/v1/incidents/{id}`   | VIEWER, APPROVER, ADMIN | 200, or 404 problem+json when missing                 |
 | GET    | `/api/v1/incidents/{id}/investigation` | VIEWER, APPROVER, ADMIN | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
 | GET    | `/api/v1/ai-usage/summary?from=&to=` | VIEWER, APPROVER, ADMIN | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
@@ -515,15 +583,20 @@ python -m venv .venv && .venv/Scripts/activate     # Linux/macOS: source .venv/b
 python -m pip install -e ".[dev]"
 python -m pytest
 
+# Dashboard (Node.js 22.13+ / 24+)
+cd apps/dashboard
+npm ci && npm run lint && npm run typecheck && npm test && npm run build
+
 # Compose files
 docker compose -f infra/docker-compose.yml config -q
 docker compose -f infra/docker-compose.yml --profile worker config -q
-docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q
+docker compose -f infra/docker-compose.yml --profile worker --profile ai --profile ui config -q
+docker compose -f infra/docker-compose.yml --profile ui build dashboard
 ```
 
 What the suites cover:
 
-- **Java (187 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
+- **Java (219 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
   authenticator), plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
@@ -533,7 +606,10 @@ What the suites cover:
   approve writes one `remediation.approved` outbox event, reject/expiry write none, publishing to its own
   stream leaves `incident.created` alone, V6 schema, the execution endpoint), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP),
-  `SecurityIntegrationTest` (48 tests: the full role × endpoint matrix with 200/201/403, the same 401 for
+  `IncidentListIntegrationTest` (17 tests: keyset pages with tied timestamps and inserts between pages
+  have no duplicates or gaps, filters, the investigation headline, `pendingProposals` without expired or
+  decided proposals, 400 for every invalid parameter or a tampered cursor),
+  `SecurityIntegrationTest` (62 tests: the full role × endpoint matrix, `GET /api/v1/me` for every role with 200/201/403, the same 401 for
   missing, unknown, revoked and expired tokens and inactive users, public probes, health components for
   ADMIN only, the token user as decision actor, `actor` in the body refused, `last_used_at` at most once
   per minute), `TokenCliIntegrationTest` (5 tests: the token is printed once and only its hash is stored,
@@ -569,6 +645,11 @@ What the suites cover:
   fake clock; an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
   `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
+- **Dashboard (25 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
+  fail the test): login success and failure, a 401 clears the token and returns to login, the token never
+  reaches the URL, `localStorage`, request URLs, the page or the console, no approve/reject for VIEWER, the
+  reason rules (reject, HIGH approve), clear 400/403/409 messages, execution polling, "Load more" with
+  `nextCursor`, HTML from the API shown as text, auto-refresh only while visible, the AI cost windows.
 
 Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
 the run is then incomplete). CI does not allow that; see below.
@@ -576,13 +657,14 @@ the run is then incomplete). CI does not allow that; see below.
 ## CI
 
 `.github/workflows/ci.yml` runs on pushes to `main`/`master`, on pull requests, and manually
-(`workflow_dispatch`), on GitHub-hosted `ubuntu-24.04` runners (Docker included). Three parallel jobs:
+(`workflow_dispatch`), on GitHub-hosted `ubuntu-24.04` runners (Docker included). Four parallel jobs:
 
 | Job | Steps |
 |-----|-------|
-| `compose` | `docker compose ... config -q` for the default, `worker`, and `worker` + `ai` profiles; checks that the default profile is still only `postgres redis` |
+| `compose` | `docker compose ... config -q` for the default, `worker`, `worker` + `ai` and all profiles (with `ui`); checks that the default profile is still only `postgres redis`, that `ui` is `core-api dashboard postgres redis` and that the dashboard port is bound to 127.0.0.1 |
 | `java` | Temurin JDK 25 (Maven cache keyed on `pom.xml`) → `docker info` → `mvn -B test` → report check |
 | `python` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `docker info` → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check |
+| `dashboard` | Node.js latest LTS (`lts/*`, npm cache keyed on `package-lock.json`) → `npm ci` → lint → typecheck → test (Vitest, fake API) → build |
 
 **Report check**: `.github/scripts/check_test_reports.py` reads the JUnit XML reports and fails the job
 if any test was skipped, or if a Testcontainers class/module ran fewer tests than expected (`--expect
@@ -596,7 +678,8 @@ no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_
 throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
 `tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14` and
 `tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
-`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=48`,
+`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=62`,
+`IncidentListIntegrationTest=17`,
 `TokenCliIntegrationTest=5` and `ApiTokenLogSafetyIntegrationTest=1`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`
 service only, never to the worker.

@@ -36,6 +36,22 @@ jobs:
       - name: Validate worker + ai profiles (LiteLLM gateway; no secrets needed to validate)
         run: docker compose -f infra/docker-compose.yml --profile worker --profile ai config -q
 
+      - name: Validate all profiles (worker + ai + ui)
+        run: docker compose -f infra/docker-compose.yml --profile worker --profile ai --profile ui config -q
+
+      - name: The ui profile runs the dashboard behind core-api, on loopback only
+        run: |
+          services="$(docker compose -f infra/docker-compose.yml --profile ui config --services | sort | xargs)"
+          echo "ui services: $services"
+          test "$services" = "core-api dashboard postgres redis"
+          docker compose -f infra/docker-compose.yml --profile ui config --format json \
+            | python3 -c '
+          import json, sys
+          ports = json.load(sys.stdin)["services"]["dashboard"]["ports"]
+          assert ports and all(p.get("host_ip") == "127.0.0.1" for p in ports), ports
+          print("dashboard ports:", ports)
+          '
+
       - name: Default profile starts only postgres and redis
         run: |
           services="$(docker compose -f infra/docker-compose.yml config --services | sort | xargs)"
@@ -97,9 +113,10 @@ jobs:
           --expect RemediationExecutionIntegrationTest=6
           --expect HealthIntegrationTest=3
           --expect HealthWithoutRedisIntegrationTest=3
-          --expect SecurityIntegrationTest=48
+          --expect SecurityIntegrationTest=62
           --expect TokenCliIntegrationTest=5
           --expect ApiTokenLogSafetyIntegrationTest=1
+          --expect IncidentListIntegrationTest=17
           target/surefire-reports/TEST-*.xml
 
       - name: Upload test reports
@@ -172,3 +189,38 @@ jobs:
           path: apps/ai-agent-worker/test-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  dashboard:
+    name: Dashboard (React + Vite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/dashboard
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js (latest LTS)
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/dashboard/package-lock.json
+
+      - name: Install (exact versions from package-lock.json)
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Vitest + React Testing Library against a fake API (MSW); no network, no core-api needed.
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
