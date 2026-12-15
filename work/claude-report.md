@@ -1,5 +1,87 @@
 # Claude Code Report
 
+## Task 009: real restart of checkout-demo without the Docker socket, plus recovery verification
+
+Date: 2026-12-15 · Status: **Implemented, validated and smoke-tested end to end on the real local stack (section 3b). All suites green with 0 skipped tests. The restart chain was also run in an isolated Compose project (section 3).** Claude did not touch `infra/.env`, `graphify-out/` or the content of `infra/secrets/`, and created no real token; the isolated runs used a fixed dummy string in a temporary folder. The user created the restart token file for the smoke test (git-ignored, not committed).
+
+### 1. Change
+
+**checkout-demo** (`admin.py`, `app.py`, `__main__.py`):
+- `bootId` (UUID) and `startedAt` per process, in `/healthz` and `/admin/info`.
+- `POST /admin/restart`: bearer token from a file (`hmac.compare_digest`), 503 / 401 / 409 / 202, then a graceful exit with code 75.
+
+**Worker:**
+- `REMEDIATION_EXECUTOR=simulated|hybrid`; allowlist `REMEDIATION_RESTART_TARGETS`, validated at startup.
+- `http_restart.py` (`http-restart-v1`): info → restart → poll until a new `bootId` is healthy. No retry.
+- `execution_store.py`: per-service cooldown from `remediation_executions`; the verification row is written in the success transaction.
+- `recovery_verifier.py`: third thread, every 15 s; RECOVERED / NOT_RECOVERED with audit rows.
+- Sanitizer: `annotations.description` (as `alertDescription`) and `annotations.runbook`, 500 characters each. Prompt version `v4`.
+
+**core-api:** Flyway V10 `remediation_verifications` (V1..V9 unchanged); `verification` in `GET /api/v1/remediations/{id}/execution` (additive).
+
+**Dashboard:** recovery badge under the execution result, polled every 5 s until final. The execution poll now lasts 90 s (was 60 s), because a real restart may take 60 s.
+
+**Infra and CI:** read-only token mounts, new variables in Compose and `.env.example`, `runbook` on the three rules, CI checks (simulated by default, read-only token mounts, no Docker socket) and new `--expect` counts.
+
+### 2. Design decisions
+
+1. **Exit code 75, restart policy unchanged.** `unless-stopped` restarts on every exit code; a non-zero code also works with `on-failure` and is easy to recognise. uvicorn is stopped through `should_exit`, not a signal, because a signal to PID 1 in a container is ignored without a handler.
+2. **`/admin/info` needs the token too** ("the admin endpoints answer 503"). `/healthz` shows the `bootId` without one.
+3. **JSON names are camelCase** (`bootId`, `startedAt`), as in the specified 202 answer.
+4. **Cooldown counts what may have restarted the service:** SUCCEEDED, RUNNING, interrupted, and "restart requested, not confirmed". A 401, 409 or a cooldown refusal does not count, otherwise every refusal would extend the block. An advisory lock per service makes it safe with two workers.
+5. **The executor is chosen before the claim**, so the stored row names the executor that really runs.
+6. **Longer Redis lock in hybrid mode** (timeout + 30 s). With the normal 60 s lock a slow restart could be closed as "interrupted" by another worker. The worker's `stop_grace_period` is 75 s for the same reason.
+7. **The verifier compares `resolved_at` with the deadline**, not with the current time, so worker downtime does not change the answer.
+8. **Short mount syntax for the token.** Unlike Alertmanager, worker and checkout-demo must start without the file. The price: Docker creates an empty directory when it is missing. Both services treat that as "no token"; the README has the repair steps.
+9. **The runbook of `CheckoutDemoDown` does not recommend a restart:** a service that is down cannot receive the request.
+
+### 3. Validation
+
+| Check | Result |
+|-------|--------|
+| `docker compose config -q`, default and all four profiles | OK |
+| core-api `mvn -B test` | 255 tests, 0 failures, 0 skipped |
+| worker `pytest` | 689 passed, 0 skipped |
+| checkout-demo `pytest` | 85 passed |
+| dashboard `npm ci`, lint, typecheck, test, build | OK, 35 tests |
+| `promtool check rules` / `test rules` | SUCCESS |
+| New CI step and report checks with the `--expect` values, run locally | OK |
+
+**Isolated Compose run** (project `t009-smoke`, own volumes, no published ports, dummy token, removed afterwards). Incident, approval and alert receipt were seeded with SQL; Prometheus, Alertmanager and the AI were not part of it:
+- Chaos 50 % errors → approved `RESTART_SERVICE` → SUCCEEDED by `http-restart-v1` with a new `bootId`, `downtimeMs` about 5000, chaos gone.
+- `docker events`: `die exit=75`, then `start`. A second restart right away got 409.
+- Receipt set to RESOLVED → RECOVERED, audit `REMEDIATION_VERIFIED`.
+- After a worker restart, a second approved restart → FAILED "restart cooldown active"; checkout-demo was restarted once in total.
+- The dummy token was in no container log and not in a `pg_dump`.
+- With a directory in place of the token file: `/healthz` 200, admin endpoints 503.
+
+### 3b. Smoke test on the real local stack
+
+Run by the user with the real Prometheus, Alertmanager, core-api, worker and dashboard, and DeepSeek as the AI. `REMEDIATION_EXECUTOR=hybrid`, target `checkout-demo`. Times are local (WIB).
+
+| Time | Step | Result |
+|------|------|--------|
+| 16:14:57 | `POST /chaos/errors {"rate": 0.5}` | Alert fired; the incident was created automatically |
+| | AI investigation (DeepSeek) | Proposed `RESTART_SERVICE` (MEDIUM); the rationale quotes the runbook |
+| 16:18:01 | Approved by `firman` | Execution picked up 2 s later |
+| 16:18:03 – 16:18:09 | Execution by `http-restart-v1` | SUCCEEDED, `downtimeMs` 5512, `bootId` a4698d4c… → 62678934… |
+| | State after the restart | Chaos `error_rate` 0.0; container "Up 44 seconds"; the `bootId` in `/healthz` matches the stored result |
+| 16:19:29 | Recovery verification | RECOVERED ("the alert resolved after the restart") |
+
+From chaos to verified recovery took 4 min 32 s, including the wait for the human approval.
+
+### 4. Found on the way
+
+- **Dashboard, found in the smoke test:** the banner "Approved. Waiting for the execution…" stayed after the execution had finished. It was stored as fixed text on approval and never removed. It now shows only while the page is waiting and no final result is known, so it also no longer contradicts the "No final result after 90 s" message. Two new tests (SUCCEEDED with a final verification, and FAILED) fail on the old code.
+- The sanitizer did not redact an IPv4 address followed by a full stop ("from 203.0.113.42."). Annotations are sentences, so this mattered now; fixed, with a test.
+
+### 5. Open points
+
+- The token documentation is in README.md and `apps/checkout-demo/README.md`. `infra/secrets/README.md` was left alone because of the rule not to touch that folder; a short section there would help.
+- Create `infra/secrets/checkout-demo-restart-token` **before the next `up`, also for the `worker` profile alone**, or Docker creates a directory with that name.
+- Earlier notes asked for per-risk approval rules before a real executor. They still do not exist. The one real action is MEDIUM, allowlisted and off by default.
+- All targets share one token file; more targets should get their own.
+
 ## Task 008: real alert source (checkout-demo + Prometheus + Alertmanager → core-api)
 
 Date: 2026-12-14 · Status: **Implemented, validated and smoke-tested on the real local stack with all profiles (section 4b). Docker Desktop was running; all suites are green with 0 skipped tests.** `infra/.env` and `graphify-out/` were not touched. Claude created no token and no token file; for the smoke test the user created the INGEST token file in `infra/secrets/` (git-ignored, not committed). No token or token prefix appears in this report. No real execution: that is Task 009.

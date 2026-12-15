@@ -85,12 +85,16 @@ public class RemediationRepository {
                 instant(rs, "created_at")), incidentId);
     }
 
-    /** The execution of a proposal (V6, written by the worker's remediation executor); core-api only reads it. */
+    /** The execution of a proposal (V6) and its recovery verification (V10), written by the worker; only read here. */
     public Optional<RemediationExecution> findExecution(UUID proposalId) {
         return jdbc.query("""
-                SELECT id, proposal_id, event_id, status, executor, result::text AS result, error, started_at,
-                       finished_at, created_at, updated_at
-                FROM remediation_executions WHERE proposal_id = ?
+                SELECT e.id, e.proposal_id, e.event_id, e.status, e.executor, e.result::text AS result, e.error,
+                       e.started_at, e.finished_at, e.created_at, e.updated_at,
+                       v.status AS verification_status, v.checked_at AS verification_checked_at,
+                       v.details::text AS verification_details
+                FROM remediation_executions e
+                LEFT JOIN remediation_verifications v ON v.execution_id = e.id
+                WHERE e.proposal_id = ?
                 """, (rs, row) -> new RemediationExecution(
                 rs.getObject("id", UUID.class),
                 rs.getObject("proposal_id", UUID.class),
@@ -102,7 +106,15 @@ public class RemediationRepository {
                 instant(rs, "started_at"),
                 instant(rs, "finished_at"),
                 instant(rs, "created_at"),
-                instant(rs, "updated_at")), proposalId).stream().findFirst();
+                instant(rs, "updated_at"),
+                verification(rs)), proposalId).stream().findFirst();
+    }
+
+    private RemediationExecution.Verification verification(ResultSet rs) throws SQLException {
+        String status = rs.getString("verification_status");
+        return status == null ? null : new RemediationExecution.Verification(status,
+                instant(rs, "verification_checked_at"),
+                json.readValue(rs.getString("verification_details"), JSON_OBJECT));
     }
 
     private RemediationProposal proposal(ResultSet rs, int row) throws SQLException {

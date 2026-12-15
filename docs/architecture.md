@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the architecture as implemented (Task 001–008). Planned slices are marked as
+This document describes the architecture as implemented (Task 001–009). Planned slices are marked as
 such.
 
 ## Current flow
@@ -30,7 +30,13 @@ Approve                         POST /api/v1/remediations/{id}/approve (human de
   -> PostgreSQL outbox          status APPROVED + audit row + outbox_events remediation.approved, one transaction
   -> Redis Stream               OutboxPublisher -> XADD remediation.approved
   -> Python worker              consumer group remediation-executors (same process, second thread)
-                                claim (RUNNING + EXECUTION_STARTED) -> SimulatedExecutor -> SUCCEEDED/FAILED + audit
+                                claim (RUNNING + EXECUTION_STARTED) -> executor -> SUCCEEDED/FAILED + audit
+                                simulated (default), or with REMEDIATION_EXECUTOR=hybrid a real restart:
+                                  worker -> POST checkout-demo /admin/restart -> process exits (75)
+                                  -> Docker restart policy starts it again -> new bootId healthy
+  -> recovery verification      remediation_verifications PENDING, same transaction as SUCCEEDED
+                                worker's third thread, every 15 s: alert_receipts RESOLVED -> RECOVERED,
+                                deadline passed -> NOT_RECOVERED (+ audit)
   -> GET execution              GET /api/v1/remediations/{id}/execution (core-api, read-only)
 
 refused / invalid events     -> remediation.approved.dead-letter stream
@@ -48,16 +54,16 @@ Browser                    -> dashboard (nginx, Compose profile "ui", 127.0.0.1:
 | Spring Boot Core API | Accepts and serves incidents; writes domain events to the outbox; runs the outbox publisher; **reads** investigations; authenticates API tokens (Spring Security) and hosts the token CLI |
 | PostgreSQL | System of record for incidents, the transactional outbox (`outbox_events`), and investigations (`investigations`). Schema managed by Flyway in core-api |
 | Redis Streams | Event transport. One stream per event type: `incident.created`, `remediation.approved` |
-| Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals with the **simulated** executor and is the only writer of `remediation_executions` |
+| Python AI agent worker | Consumes `incident.created`, validates it, runs the investigation (deterministic placeholder by default, or Gemini via LiteLLM), and is the **only writer** of `investigations`. A second consumer runs approved remediation proposals (simulated by default; opt-in real restart of allowlisted services) and is the only writer of `remediation_executions`. A third thread, the recovery verifier, is with it the only writer of `remediation_verifications`. No access to the Docker socket |
 | Dashboard (optional) | React + Vite + TypeScript single-page app in `apps/dashboard`, served by nginx (non-root) in Compose profile `ui`. A client of the core-api only: it holds no data and no secret of its own, and calls the API with the user's API token |
-| checkout-demo (optional) | Fake checkout service (FastAPI, `apps/checkout-demo`, profile `demo`): Prometheus metrics, an internal traffic generator and in-memory chaos switches (error rate, latency, unhealthy). The demo's alert source; no real business logic |
+| checkout-demo (optional) | Fake checkout service (FastAPI, `apps/checkout-demo`, profile `demo`): Prometheus metrics, an internal traffic generator and in-memory chaos switches (error rate, latency, unhealthy), and a token-protected endpoint that ends its own process. The demo's alert source and restart target; no real business logic |
 | Prometheus + Alertmanager (optional) | Profile `demo`, pinned images. Prometheus scrapes checkout-demo every 5 s and evaluates `infra/prometheus/rules/` every 15 s; Alertmanager groups the alerts and posts them to core-api with an INGEST token read from a file |
 | LiteLLM gateway (optional) | OpenAI-compatible proxy in front of the DeepSeek and Gemini APIs (`ghcr.io/berriai/litellm`, profile `ai`). Holds `DEEPSEEK_API_KEY` and `GEMINI_API_KEY`; the worker authenticates with `LITELLM_MASTER_KEY` |
 
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
-profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V8, healthcheck
+profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V10, healthcheck
 `GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
 opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
 healthy (`depends_on … required: false`, so the `worker` profile alone does not need it). The
@@ -82,7 +88,8 @@ Prometheus and Alertmanager. Alertmanager waits for core-api healthy; Prometheus
   instead of hanging for the 30 s default.
 - Worker (`python -m agent_worker.health`): Redis (ping + both consumer groups, `incident-investigators`
   and `remediation-executors`) **and** PostgreSQL (tables `investigations` (V3), `remediation_proposals`
-  and `audit_logs` (V5), `remediation_executions` (V6)) are both mandatory.
+  and `audit_logs` (V5), `remediation_executions` (V6), `alert_receipts` (V9),
+  `remediation_verifications` (V10)) are both mandatory.
 
 ## Domain
 
@@ -117,7 +124,8 @@ authorization"): 401 without a valid token, 403 with the wrong role.
     `{"reason"}`; the actor is the token's user: 200 with the proposal; 400 missing reason (reject, or
     approve of a HIGH-risk action) or an `actor` field in the body; 404 unknown proposal; 409 not PROPOSED
     any more, expired, or (approve) no longer valid for the catalog.
-  - `GET /api/v1/remediations/{id}/execution` (read-only): 200 with the execution; 404 `Remediation
+  - `GET /api/v1/remediations/{id}/execution` (read-only): 200 with the execution, including
+    `verification` (null, or `{status, checkedAt, details}`; new in Task 009, other fields unchanged); 404 `Remediation
     execution not found` while the worker has not stored one; 404 `Remediation proposal not found`.
 
 ### Incident list
@@ -256,7 +264,8 @@ proposal's status and appends the matching audit row. V1–V4 are unchanged.
 
 Since V6 the audit log also holds the execution actions (same entity, the proposal):
 `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED` (actor
-`remediation-executor`) and `EXECUTION_ENQUEUED` (actor `enqueue-approved`).
+`remediation-executor`) and `EXECUTION_ENQUEUED` (actor `enqueue-approved`). Since V10 also
+`REMEDIATION_VERIFIED` and `REMEDIATION_NOT_RECOVERED` (actor `remediation-verifier`).
 
 ### Remediation executions (`remediation_executions`, Flyway V6)
 
@@ -268,13 +277,31 @@ One row per executed proposal, written only by the worker's executor; core-api o
 | `proposal_id` | UUID NOT NULL | FK → `remediation_proposals(id)`; **UNIQUE**: a proposal is executed at most once |
 | `event_id` | UUID NOT NULL | eventId of the `remediation.approved` event that claimed it; **UNIQUE** |
 | `status` | VARCHAR(10) NOT NULL | `RUNNING`, `SUCCEEDED`, `FAILED` (CHECK) |
-| `executor` | VARCHAR(50) NOT NULL | Executor version, e.g. `simulated-v1` |
+| `executor` | VARCHAR(50) NOT NULL | Executor version: `simulated-v1` or `http-restart-v1`. The restart cooldown is read from these rows |
 | `result` | JSONB NULL | Executor output, an object; only for `SUCCEEDED`, which requires it (CHECK) |
 | `error` | TEXT NULL | Set exactly for `FAILED`, 1–2000 chars (CHECK) |
 | `started_at`, `finished_at` | TIMESTAMPTZ | `finished_at` NULL exactly while `RUNNING` (CHECK), never before `started_at` |
 | `created_at`, `updated_at` | TIMESTAMPTZ NOT NULL | Default `now()` |
 
 V1–V5 are unchanged.
+
+### Remediation verifications (`remediation_verifications`, Flyway V10)
+
+"The action ran" and "the service recovered" are different facts. One row per successful `RESTART_SERVICE`
+execution, written only by the worker; core-api only reads it.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | UUID PK | Generated by the worker |
+| `execution_id` | UUID NOT NULL | FK → `remediation_executions(id)`; **UNIQUE** |
+| `incident_id` | UUID NOT NULL | FK → `incidents(id)`; indexed |
+| `status` | VARCHAR(20) NOT NULL | `PENDING`, `RECOVERED`, `NOT_RECOVERED`, `NOT_APPLICABLE` (CHECK) |
+| `deadline_at` | TIMESTAMPTZ NOT NULL | Execution end + `REMEDIATION_VERIFY_TIMEOUT_S`; no meaning for `NOT_APPLICABLE` |
+| `checked_at` | TIMESTAMPTZ NULL | Set exactly for `RECOVERED` / `NOT_RECOVERED` (CHECK) |
+| `details` | JSONB NOT NULL | Object; `resolvedAt`, `secondsAfterExecution`, or the reason and deadline |
+| `created_at`, `updated_at` | TIMESTAMPTZ NOT NULL | Default `now()` |
+
+A partial index on `deadline_at WHERE status = 'PENDING'` serves the verifier. V1–V9 are unchanged.
 
 ## Event publishing (transactional outbox)
 
@@ -494,7 +521,7 @@ excerpt. Incident and event IDs, timestamps and all other `rawPayload` keys neve
 
 ### AI safety
 
-All incident content (title, labels, raw log) is treated as **untrusted data**. `sanitizer.py` runs a
+All incident content (title, labels, annotations, raw log) is treated as **untrusted data**. `sanitizer.py` runs a
 fixed pipeline on every text field: *extract (allowlist) → redact → neutralize → clean → truncate*.
 
 **Redaction** (replaced by the markers `[REDACTED]`, `[EMAIL]`, `[PHONE]`, `[NUMBER]`, `[IP]`; rules
@@ -524,14 +551,15 @@ other numbers of 12+ digits, IPv4 and IPv6 addresses, and long high-entropy stri
 
 | Limit | Value | Behaviour |
 |-------|-------|-----------|
-| Raw payload | 1 MiB (serialized) | Larger: labels are kept, no log excerpt; `rawPayload` listed in `truncated` |
+| Raw payload | 1 MiB (serialized) | Larger: labels are kept, no annotations, no log excerpt; `rawPayload` listed in `truncated` |
 | `source`, `serviceName` | 120 chars | Cut with `…` |
 | `title` | 300 chars | Cut with `…` |
 | `alertname`, error type | 200 chars | Cut with `…` |
+| `alertDescription`, `runbook` | 500 chars each | `rawPayload.annotations.description` / `.runbook`; no other annotation is sent. Cut with `…` |
 | Log lines | first 20 + last 20 non-empty lines | Middle replaced by `[… N lines omitted …]` |
 | Log line | 300 chars (raw lines pre-cut at 1200 chars on a whitespace boundary) | Cut with `…` |
 | Log excerpt | 3000 chars | Cut with `…` |
-| Whole context | 4000 chars (serialized) | Log excerpt shrunk, then dropped |
+| Whole context | 4000 chars (serialized) | Log excerpt shrunk, then dropped; then the annotations |
 
 Lines are selected before they are redacted (redacting a whole large log is slow), and each selected
 block is redacted separately, so a secret split across the omission marker cannot leak. When anything
@@ -541,7 +569,9 @@ is cut, the context carries a `truncated` list naming the fields, so the model k
 data), `response_format = {"type": "json_object"}`, no `temperature` (newer Gemini models reject it;
 LiteLLM returns HTTP 400), `max_tokens 4096`, HTTP timeout `AI_REQUEST_TIMEOUT_S` (default 30 s,
 validated below the 60 s eventId lock TTL). The gateway's own retries are off (`num_retries: 0`), so
-the worker's pending-entry mechanism is the only retry loop. The prompt version is `v2`.
+the worker's pending-entry mechanism is the only retry loop. The prompt version is `v4`: it names `alertDescription` and `runbook` as evidence to weigh
+that is still data. A runbook can therefore favour an action, but the catalog, the risk levels and the human approval
+do not change.
 
 **Answer contract** (validated with pydantic, strict, extra keys rejected, duplicate keys rejected,
 answers over 16 000 characters rejected). A markdown code fence is accepted only when it wraps the
@@ -666,7 +696,7 @@ the AI cooldown, for the placeholder, or for an answer given by the fallback.
 ### Remediation proposals and human approval
 
 Task 005a added proposals and decisions. Approval records the decision and, since Task 005b, queues a
-`remediation.approved` event for the simulated executor (see "Remediation execution (simulated)").
+`remediation.approved` event for the worker's executor (see "Remediation execution").
 
 **Catalog (allowlist).** `RESTART_SERVICE` (MEDIUM), `SCALE_UP` (MEDIUM; `replicas` 1..10),
 `ROLLBACK_DEPLOYMENT` (HIGH), `CLEAR_CACHE` (LOW), `NOTIFY_ONCALL` (LOW). Every action requires
@@ -705,13 +735,15 @@ a PROPOSED row past `expires_at` as `EXPIRED` without writing; there is no backg
 token). It is written to `decided_by` and `audit_logs.actor`. A request body that still contains `actor`,
 even `null`, is refused with 400. An old client therefore gets an error instead of silently deciding as
 the token's user. Any APPROVER may still approve any risk level. Per-risk rules (for example two people
-for HIGH) are not implemented and must exist before a real executor does.
+for HIGH) are not implemented and must exist before a HIGH-risk action is executed for real. The one real action,
+`RESTART_SERVICE`, is MEDIUM.
 
-### Remediation execution (simulated)
+### Remediation execution
 
-Task 005b executes APPROVED proposals with a **simulated** executor. No code touches real infrastructure:
-no subprocess, no Docker or Kubernetes SDK, no HTTP call to an external system. A static worker test
-enforces it.
+APPROVED proposals are executed by the worker: **simulated** by default (Task 005b), or with a real restart of
+allowlisted services (Task 009, `REMEDIATION_EXECUTOR=hybrid`). There is no subprocess, no Docker or Kubernetes
+SDK and no Docker socket anywhere, and `httpx` is used by two modules only (the restart executor and the LiteLLM
+client). A static worker test enforces it.
 
 **Approval → event.** `RemediationService.approve` writes, in one transaction, the conditional status
 UPDATE, the `APPROVED` audit row and the `remediation.approved` outbox row. Only the request that wins
@@ -728,7 +760,8 @@ and `incident.created` is untouched.
 **Exactly once per proposal, never re-run:**
 
 1. Invalid envelope/payload: dead-letter + `XACK`, nothing else.
-2. Redis lock per proposal (`SET NX PX LOCK_TTL_MS`) for the whole claim → execute → finish sequence.
+2. Redis lock per proposal (`SET NX PX`) for the whole claim → execute → finish sequence. TTL: `LOCK_TTL_MS`, or in
+   hybrid mode at least the restart timeout + 30 s, so a slow restart is never mistaken for a dead worker.
 3. One transaction with `SELECT ... FOR UPDATE` on the proposal:
    - an execution exists and is `SUCCEEDED`/`FAILED`: duplicate, `XACK`;
    - an execution exists and is `RUNNING`: an earlier worker died after its claim. It becomes `FAILED`
@@ -737,22 +770,80 @@ and `incident.created` is untouched.
    - the proposal is missing, not `APPROVED`, has parameters or a risk outside the catalog
      (`targetService` = the incident's `serviceName`), or does not match the event: audit
      `EXECUTION_REFUSED`, then dead-letter + `XACK`. No execution;
+   - a real restart of a service that is still in its cooldown: a `FAILED` row "restart cooldown active" plus audit
+     `EXECUTION_FAILED`, then `XACK`. No execution;
    - otherwise INSERT the `RUNNING` row (`UNIQUE(proposal_id)`) plus audit `EXECUTION_STARTED`, and
      commit. **The claim is durable before the executor runs.**
 4. Run the executor. Any exception is a `FAILED` execution (never a retry).
 5. `RUNNING` → `SUCCEEDED`/`FAILED` plus audit `EXECUTION_SUCCEEDED`/`EXECUTION_FAILED` in one
-   transaction (`WHERE status = 'RUNNING'`), then `XACK`.
+   transaction (`WHERE status = 'RUNNING'`), then `XACK`. A successful `RESTART_SERVICE` also gets its
+   `remediation_verifications` row in this transaction.
 
 Redis/PostgreSQL down before step 3 commits: the entry stays pending, the executor is not called, and the
 run loop retries. Down after step 4: the redelivery finds the `RUNNING` row and closes it as interrupted,
-so the result of that run is lost to manual review rather than repeated. This is acceptable for a
-simulated executor; a real one would need an idempotency key per action at the target system.
+so the result of that run is lost to manual review rather than repeated. An interrupted restart counts for the
+cooldown, because it may have happened.
 
-**Executor.** `RemediationExecutor` protocol (`name`, `execute(request) -> result`); the only
-implementation is `SimulatedExecutor` (`simulated-v1`), deterministic per action (for example
-`ROLLBACK_DEPLOYMENT` → `{"rolledBackTo": "previous"}`). `REMEDIATION_EXECUTOR=simulated` is the only
-valid value; anything else stops the worker at startup (exit 2). `SIMULATED_EXECUTOR_FAIL_ACTIONS` lists
-actions that fail on purpose (demo of `FAILED`).
+**Executors.** `RemediationExecutor` protocol (`name`, `cooldown_s`, `execute(request) -> result`).
+`SimulatedExecutor` (`simulated-v1`) is deterministic per action (for example `ROLLBACK_DEPLOYMENT` →
+`{"rolledBackTo": "previous"}`); `SIMULATED_EXECUTOR_FAIL_ACTIONS` lists actions that fail on purpose.
+`REMEDIATION_EXECUTOR` is `simulated` (default) or `hybrid`; anything else stops the worker at startup (exit 2).
+In hybrid mode a router picks the executor per proposal before the claim, so the stored row names the executor that
+really runs: `RESTART_SERVICE` of a service in `REMEDIATION_RESTART_TARGETS` → `HttpRestartExecutor`
+(`http-restart-v1`); everything else → simulated.
+
+#### Real restart without the Docker socket
+
+The restart is the application's own. checkout-demo has `POST /admin/restart`; the process answers 202, shuts down
+gracefully after 0.5 s and exits with code 75. The container's restart policy (`unless-stopped`) starts it again.
+The worker only sends an HTTP request.
+
+**Why not the Docker socket.** Whoever can write to `/var/run/docker.sock` can start a privileged container with the
+host's file system mounted, i.e. is root on the host. A read-only mount of the socket does not change that. The
+worker processes text from alerts and answers from an AI model, so it is the last component that should hold this
+power. With the admin endpoint, the worst a compromised worker can do is restart checkout-demo, at most once per
+30 s of uptime.
+
+**Service side** (`checkout_demo/admin.py`):
+- Each process creates a `bootId` (UUID) and `startedAt`, shown by `/healthz` and `/admin/info`.
+- Both admin endpoints need `Authorization: Bearer <token>`. The token comes from a file that is read per request,
+  and is compared with `hmac.compare_digest`. No usable file (missing, empty, a directory, not printable ASCII) →
+  503, and the service keeps running. Wrong or missing token → 401. Neither the token nor the header is logged.
+- 409 below 30 s of uptime or while a restart is in progress. This stops restart loops, and stays above the 10 s
+  after which Docker resets its restart back-off.
+- Exit code 75 is non-zero, so `restart: on-failure` would work as well, and it differs from a crash (1), uvicorn's
+  startup failure (3) and `docker stop` (0 or 143).
+
+**Worker side** (`http_restart.py`):
+1. `GET /admin/info` → old `bootId`.
+2. `POST /admin/restart` → 202. Sent at most once per execution.
+3. Poll `/healthz` every 0.5 s until the `bootId` is a different one **and** the status is 200, for at most
+   `REMEDIATION_RESTART_TIMEOUT_S`. A 200 from the old process is not a restart.
+
+- Every failure is FAILED with a fixed message; there is no automatic retry. Requests time out after 3 s, redirects
+  are not followed and proxy variables are ignored, so the token goes to the target only. Error texts name the
+  exception type and never quote it. From the target's answers only a valid UUID is stored.
+- The allowlist accepts `http(s)://<one DNS label>[:port]` and nothing else: no IP address, no `localhost`, no name
+  with a dot. This keeps the target inside the Compose network. All targets share one token file.
+- **Cooldown.** At the claim, under a PostgreSQL advisory lock per service, the worker looks for an earlier real
+  restart of the same service in `remediation_executions`. `RUNNING`, `SUCCEEDED`, interrupted, and "restart
+  requested, not confirmed" rows count. Refusals (401, 409, cooldown) do not, because nothing was restarted.
+
+**Recovery verification** (`recovery_verifier.py`). The verifier closes `PENDING` rows by comparing the alert's
+`resolved_at` with the row's deadline, not with the current time. A worker that was down therefore reaches the same
+answer later. Rows are claimed with `FOR UPDATE SKIP LOCKED` and updated `WHERE status = 'PENDING'`, with the audit
+row in the same transaction, so several workers never decide twice. RECOVERED means the alert resolved in time; it
+does not prove that the restart was the cause (`secondsAfterExecution` is negative when the alert had resolved
+before the restart finished).
+
+**Production path (not implemented).** On Kubernetes the same executor interface would do a rollout restart: patch
+the `kubectl.kubernetes.io/restartedAt` annotation in the Deployment's pod template, then watch the rollout. The
+worker would run with its own ServiceAccount, bound by a namespaced Role that allows `get` and `patch` on
+`deployments` with `resourceNames: ["checkout-demo"]` only. It would have no rights on pods, secrets, other
+Deployments or the cluster. The rollout replaces pods gradually, so a restart would not even cause downtime, and the
+shared restart token disappears in favour of the ServiceAccount's short-lived token. RBAC cannot limit *which*
+fields are patched; an admission policy can, if that matters. The allowlist, cooldown, approval and verification stay
+the same.
 
 **Queueing old approvals.** `python -m agent_worker.enqueue_approved` (dry-run by default; `--apply`)
 writes the same `remediation.approved` envelope to `outbox_events` (never straight to Redis) for APPROVED
@@ -852,7 +943,8 @@ AI model, so all of it is rendered as React text nodes. `dangerouslySetInnerHTML
   action (the same rule as the server, which stays authoritative). 400, 403 and 409 get specific messages;
   after a 409 the page reloads the proposal's current state.
 - After an approval the page polls `GET /api/v1/remediations/{id}/execution` every 2 s until it is
-  SUCCEEDED or FAILED, for at most 60 s.
+  SUCCEEDED or FAILED, for at most 90 s. A recovery verification that is PENDING (also one found when the page
+  loads) is polled every 5 s until it is final; then the page reloads once, for the audit log and the alert.
 - The AI cost page calls `/api/v1/ai-usage/summary` for the last 24 hours, 7 days or 31 days.
 
 **Serving.** A multi-stage Dockerfile builds with Node (latest LTS) and copies `dist/` into
@@ -941,7 +1033,8 @@ A firing alert maps to a `CreateIncidentRequest`:
   non-empty readable file, and points to `infra/secrets/README.md`.
 
 **Alert rules** (`infra/prometheus/rules/checkout-demo.yml`, unit-tested with `promtool test rules`). Every alert
-has `service: checkout-demo` and a `summary` / `description`:
+has `service: checkout-demo` and a `summary` / `description` / `runbook` (the known remediation; `description` and
+`runbook` are part of the AI context):
 - error ratio over 1 m > 20 % for 1 m → critical;
 - p95 latency over 1 m > 1 s for 1 m → warning;
 - `up == 0` for 30 s → critical.
@@ -954,7 +1047,8 @@ Routing groups by `alertname, service`, with `group_wait` 10 s, `group_interval`
 - Latency is `asyncio.sleep`, so there is no CPU burn and no memory growth. Errors are a random draw.
 - The internal generator runs the checkout logic 5 times per second without HTTP, with at most 100 in flight.
 - Chaos inputs outside their range, or of the wrong JSON type, get a 400 that does not echo the input.
-- The chaos endpoints are unauthenticated and therefore published on 127.0.0.1 only.
+- The chaos endpoints are unauthenticated and therefore published on 127.0.0.1 only. The admin endpoints need a
+  token (see "Real restart without the Docker socket").
 
 ## Roadmap
 
@@ -969,14 +1063,13 @@ Routing groups by `alertname, service`, with `group_wait` 10 s, `group_interval`
   `python -m agent_worker.backfill --apply` (dry-run first). Done for the local development database on
   2026-12-08 (8 incidents). The tool is idempotent, so running it again is harmless.
 
-- Remediation: per-risk approval rules (e.g. two approvers for HIGH) before any real executor; a real
-  executor would need per-action idempotency keys at the target and a review flow for `interrupted`
-  executions.
+- Remediation: per-risk approval rules (e.g. two approvers for HIGH) before any HIGH-risk action is executed for
+  real; a review flow for `interrupted` and NOT_RECOVERED executions; one restart token per target once there is
+  more than one; the Kubernetes path described in "Real restart without the Docker socket".
 - Authentication: OAuth 2.0 / OIDC (Keycloak or another IdP) as described in "Authentication and
   authorization"; until then tokens are managed with the core-api CLI. With an IdP the dashboard would
   sign in with authorization code + PKCE instead of a pasted token.
-- Alerts: real remediation against checkout-demo (Task 009: restart / scale through a controlled executor);
-  optionally closing an incident when its alert resolves, after review; more alert sources (other webhook
+- Alerts: optionally closing an incident when its alert resolves, after review; more alert sources (other webhook
   formats) through the same incident path.
 - Dashboard: an end-to-end test (Playwright) against the real stack in CI, and live updates
   (server-sent events) instead of 15 s polling.

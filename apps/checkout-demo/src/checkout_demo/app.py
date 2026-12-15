@@ -6,6 +6,8 @@ Everything here is a simulation for the alerting demo:
   same checkout logic, so the metrics keep moving without a separate load generator.
 * Chaos switches change how that logic behaves: an error rate, an added latency and an "unhealthy" flag for
   ``/healthz``. They live **only in memory**: restarting the process (or container) restores normal behaviour.
+* ``/admin/restart`` (token required, see ``checkout_demo.admin``) ends the process; the container's restart policy
+  starts it again.
 * Latency is ``asyncio.sleep``: it holds no CPU and no memory. There is no real failure, leak or CPU burn.
 
 All handlers are ``async`` and run on one event loop, so the chaos state needs no lock.
@@ -22,12 +24,15 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
+
+from checkout_demo.admin import BootInfo, admin_router, token_file_from_env
 
 log = logging.getLogger("checkout_demo")
 
@@ -146,15 +151,23 @@ def traffic_rps_from_env() -> float:
     return rps
 
 
+def _no_restart() -> None:
+    log.warning("restart requested, but this app is not run by `python -m checkout_demo`: nothing to exit")
+
+
 def create_app(
     *,
     traffic_rps: float | None = None,
     rng: random.Random | None = None,
     sleep: Sleep = asyncio.sleep,
     clock: Clock = time.perf_counter,
+    uptime_clock: Clock = time.monotonic,
+    restart_token_file: Path | None = None,
+    request_exit: Callable[[], None] = _no_restart,
 ) -> FastAPI:
     rps = traffic_rps_from_env() if traffic_rps is None else traffic_rps
     chaos = ChaosState()
+    boot = BootInfo(uptime_clock)
     metrics = Metrics()
     metrics.show(chaos)
     checkout = Checkout(chaos, metrics, rng or random.Random(), sleep, clock)
@@ -162,7 +175,8 @@ def create_app(
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         task = asyncio.create_task(TrafficGenerator(checkout, rps).run()) if rps > 0 else None
-        log.info("checkout-demo started (traffic %s checkouts/s); chaos state is in memory only", rps)
+        log.info("checkout-demo started (traffic %s checkouts/s, boot_id=%s); chaos state is in memory only",
+                 rps, boot.boot_id)
         try:
             yield
         finally:
@@ -174,6 +188,7 @@ def create_app(
     app = FastAPI(title="checkout-demo", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.chaos = chaos
     app.state.metrics = metrics
+    app.include_router(admin_router(boot, restart_token_file or token_file_from_env(), request_exit, sleep))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -189,8 +204,8 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
         if chaos.unhealthy:
-            return JSONResponse(status_code=503, content={"status": "unhealthy", "reason": "chaos"})
-        return JSONResponse(content={"status": "ok"})
+            return JSONResponse(status_code=503, content={"status": "unhealthy", "reason": "chaos", **boot.as_json()})
+        return JSONResponse(content={"status": "ok", **boot.as_json()})
 
     @app.get("/metrics")
     async def prometheus_metrics() -> Response:

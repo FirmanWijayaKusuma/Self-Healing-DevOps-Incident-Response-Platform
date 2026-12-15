@@ -22,9 +22,10 @@ Limits (all deterministic: same input, same output):
 | source, serviceName | MAX_SHORT_TEXT chars |
 | title        | MAX_TITLE chars |
 | alertname, errorType | MAX_LABEL chars |
+| alertDescription, runbook | MAX_ANNOTATION chars (annotations.description / annotations.runbook only) |
 | logExcerpt   | first LOG_HEAD_LINES + last LOG_TAIL_LINES non-empty lines (+ one "[… N lines omitted …]" line),
 |              | each <= MAX_LOG_LINE_CHARS, total <= MAX_LOG_CHARS |
-| whole context | MAX_CONTEXT_CHARS of compact JSON; the logExcerpt is shortened further to fit |
+| whole context | MAX_CONTEXT_CHARS of compact JSON; the logExcerpt (then the annotations) are shortened to fit |
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ MAX_RAW_PAYLOAD_BYTES = 1_048_576   # 1 MiB
 MAX_SHORT_TEXT = 120          # source, serviceName
 MAX_TITLE = 300
 MAX_LABEL = 200               # alertname, errorType
+MAX_ANNOTATION = 500          # alertDescription, runbook
 LOG_HEAD_LINES = 20           # kept from the start of the log (first error, context)
 LOG_TAIL_LINES = 20           # kept from the end of the log (final error, stack bottom)
 MAX_LOG_LINES = LOG_HEAD_LINES + LOG_TAIL_LINES
@@ -53,6 +55,8 @@ REDACTED = "[REDACTED]"
 FILTERED = "[FILTERED]"
 LONG_TOKEN = "[" + ELLIPSIS + " long token omitted " + ELLIPSIS + "]"
 
+# Context field -> key under rawPayload.annotations (Alertmanager). Only these two annotations are sent.
+ANNOTATION_FIELDS = {"alertDescription": "description", "runbook": "runbook"}
 # rawPayload keys looked at (first match wins). Alertmanager-style payloads keep them under "labels".
 ALERTNAME_KEYS = ("alertname", "alertName", "alert_name")
 ERROR_TYPE_KEYS = ("errorType", "error_type", "exceptionType", "exception_type", "errorClass", "error_class")
@@ -127,7 +131,7 @@ _REDACTION_RULES: tuple[Callable[[str], str], ...] = (
     _sub(r"(?<![\w.-])08\d{8,11}(?![\w.-])", "[PHONE]"),                               # 081234567890
     _sub(r"(?<![\w])(?:\d[ -]?){12,18}\d(?![\w])", _card_number),     # card numbers (Luhn-checked)
     _sub(r"(?<![\w.])\d{12,}(?![\w.])", "[NUMBER]"),                  # national ID, account numbers
-    _sub(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", "[IP]"),                       # IPv4
+    _sub(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)", "[IP]"),                       # IPv4, also before a full stop
     _sub(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![\w:])", "[IP]"),        # IPv6, full form
     _sub(r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?(?![\w:])", "[IP]"),
     # Remaining long random-looking strings (mixed letters and digits): API keys of unknown formats
@@ -199,6 +203,14 @@ def _error_type(raw: Mapping[str, Any]) -> str | None:
     if found is None and isinstance(raw.get("error"), Mapping):
         found = _first_string(raw["error"], ("type", "class", "name"))
     return found
+
+
+def _annotations(raw: Mapping[str, Any]) -> dict[str, str]:
+    annotations = raw.get("annotations")
+    if not isinstance(annotations, Mapping):
+        return {}
+    found = {name: annotations.get(key) for name, key in ANNOTATION_FIELDS.items()}
+    return {name: value for name, value in found.items() if isinstance(value, str) and value.strip()}
 
 
 def _raw_log(raw: Mapping[str, Any]) -> str | None:
@@ -290,13 +302,20 @@ def incident_context(payload: IncidentCreatedPayload) -> dict[str, Any]:
         context["errorType"] = field("errorType", error_type, MAX_LABEL)
 
     if _serialized_size(raw) > MAX_RAW_PAYLOAD_BYTES:
-        truncated.append("rawPayload")  # too large to search: no log excerpt
-    elif (log := _raw_log(raw)) is not None:
-        excerpt, was_cut = log_excerpt(log)
-        if excerpt:
-            context["logExcerpt"] = excerpt
-            if was_cut:
-                truncated.append("logExcerpt")
+        truncated.append("rawPayload")  # too large to search: no annotations, no log excerpt
+    else:
+        for name, value in _annotations(raw).items():
+            bounded = _prescan_line(value)  # bounds the regex cost without splitting a token
+            if text := field(name, bounded, MAX_ANNOTATION):
+                context[name] = text
+            if bounded != value and name not in truncated:
+                truncated.append(name)
+        if (log := _raw_log(raw)) is not None:
+            excerpt, was_cut = log_excerpt(log)
+            if excerpt:
+                context["logExcerpt"] = excerpt
+                if was_cut:
+                    truncated.append("logExcerpt")
 
     if truncated:
         context["truncated"] = truncated
@@ -305,15 +324,17 @@ def incident_context(payload: IncidentCreatedPayload) -> dict[str, Any]:
 
 
 def _fit_context(context: dict[str, Any]) -> None:
-    """Shortens logExcerpt (then drops it) until the compact JSON fits MAX_CONTEXT_CHARS. Deterministic."""
-    while context_size(context) > MAX_CONTEXT_CHARS and "logExcerpt" in context:
-        overshoot = context_size(context) - MAX_CONTEXT_CHARS
-        log = context["logExcerpt"]
-        keep = len(log) - overshoot - 2  # escaped characters (\n, quotes) make the JSON longer than the text
-        if keep < 20:
-            del context["logExcerpt"]
-        else:
-            context["logExcerpt"] = log[: keep - 1].rstrip() + ELLIPSIS
-        truncated = context.setdefault("truncated", [])
-        if "logExcerpt" not in truncated:
-            truncated.append("logExcerpt")
+    """Shortens logExcerpt (then drops it), then alertDescription, then runbook, until the compact JSON fits
+    MAX_CONTEXT_CHARS. Deterministic."""
+    for name in ("logExcerpt", *ANNOTATION_FIELDS):
+        while context_size(context) > MAX_CONTEXT_CHARS and name in context:
+            overshoot = context_size(context) - MAX_CONTEXT_CHARS
+            text = context[name]
+            keep = len(text) - overshoot - 2  # escaped characters (\n, quotes) make the JSON longer than the text
+            if keep < 20:
+                del context[name]
+            else:
+                context[name] = text[: keep - 1].rstrip() + ELLIPSIS
+            truncated = context.setdefault("truncated", [])
+            if name not in truncated:
+                truncated.append(name)

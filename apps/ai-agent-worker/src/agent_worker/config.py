@@ -7,6 +7,7 @@ import re
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlsplit
 
 from psycopg.conninfo import make_conninfo
 
@@ -18,8 +19,16 @@ PROCESSOR_MODES = ("placeholder", "ai", "gemini")
 AI_PROVIDERS = ("gemini", "deepseek")
 AI_FALLBACKS = ("none", "placeholder")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
-# Remediation executors. Only the simulated one exists: nothing in this worker touches real infrastructure.
-REMEDIATION_EXECUTORS = ("simulated",)
+# simulated: nothing real happens. hybrid: RESTART_SERVICE of the services in REMEDIATION_RESTART_TARGETS really
+# restarts them through their own admin endpoint; everything else stays simulated.
+REMEDIATION_EXECUTORS = ("simulated", "hybrid")
+_SERVICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
+# One DNS label starting with a letter: a Compose service name. Excludes IP addresses (dotted, decimal, IPv6) and
+# every name with a dot, i.e. anything outside the Compose network.
+_COMPOSE_HOST = re.compile(r"[a-z](?:[a-z0-9_-]{0,61}[a-z0-9])?")
+# Added to the restart timeout for the Redis lock of an execution: the requests before the polling starts, a last
+# poll, and the database writes.
+EXECUTION_LOCK_MARGIN_S = 30
 
 
 @dataclass(frozen=True)
@@ -86,8 +95,16 @@ class Settings:
     remediation_stream_key: str = "remediation.approved"
     remediation_consumer_group: str = "remediation-executors"
     remediation_dead_letter_stream: str = "remediation.approved.dead-letter"
-    # "simulated" is the only valid value; anything else stops the worker at startup.
+    # simulated | hybrid; anything else stops the worker at startup.
     remediation_executor: str = "simulated"
+    # Allowlist of real restarts in hybrid mode: (serviceName, base URL) pairs, unused in simulated mode.
+    remediation_restart_targets: tuple[tuple[str, str], ...] = ()
+    # File with the bearer token of the targets' admin endpoints; read per restart, never logged.
+    remediation_restart_token_file: str = "/run/secrets/checkout-demo-restart-token"
+    remediation_restart_timeout_s: float = 60.0    # until the new process must be healthy
+    remediation_restart_cooldown_s: float = 300.0  # between two real restarts of the same service
+    # Recovery verification: the incident's alert must resolve within this time after a successful restart.
+    remediation_verify_timeout_s: float = 300.0
     # actionTypes the simulated executor fails on purpose (demo of the FAILED path); empty = none.
     simulated_executor_fail_actions: tuple[str, ...] = ()
     # True when PROCESSOR_MODE was given as the legacy "gemini" (normalized to "ai"); not a constructor arg.
@@ -136,9 +153,14 @@ class Settings:
         from agent_worker.remediation import CATALOG
 
         if self.remediation_executor not in REMEDIATION_EXECUTORS:
-            raise ValueError(f"REMEDIATION_EXECUTOR must be one of {REMEDIATION_EXECUTORS} (only the simulated "
-                             f"executor exists; nothing touches real infrastructure), got "
+            raise ValueError(f"REMEDIATION_EXECUTOR must be one of {REMEDIATION_EXECUTORS}, got "
                              f"'{self.remediation_executor}'")
+        for variable, value, highest in (
+                ("REMEDIATION_RESTART_TIMEOUT_S", self.remediation_restart_timeout_s, 600),
+                ("REMEDIATION_RESTART_COOLDOWN_S", self.remediation_restart_cooldown_s, 86_400),
+                ("REMEDIATION_VERIFY_TIMEOUT_S", self.remediation_verify_timeout_s, 86_400)):
+            if not 1 <= value <= highest:  # also refuses NaN; the cooldown cannot be switched off
+                raise ValueError(f"{variable} must be between 1 and {highest} seconds, got {value}")
         unknown = [action for action in self.simulated_executor_fail_actions if action not in CATALOG]
         if unknown:
             raise ValueError(f"SIMULATED_EXECUTOR_FAIL_ACTIONS has actionType(s) {unknown} that are not in the "
@@ -147,6 +169,14 @@ class Settings:
                    self.remediation_dead_letter_stream}
         if len(streams) != 4:
             raise ValueError("the incident and remediation streams (and their dead-letter streams) must differ")
+
+    @property
+    def execution_lock_ttl_ms(self) -> int:
+        """Redis lock of one execution. A real restart may take longer than the normal lock TTL, and a lock that
+        ends early would let another worker close the running execution as interrupted."""
+        if self.remediation_executor == "simulated":
+            return self.lock_ttl_ms
+        return max(self.lock_ttl_ms, round((self.remediation_restart_timeout_s + EXECUTION_LOCK_MARGIN_S) * 1000))
 
     def for_remediation_executor(self) -> Settings:
         """These settings with the remediation stream, group and dead-letter stream in the generic stream_key /
@@ -261,6 +291,12 @@ class Settings:
             remediation_consumer_group=get("REMEDIATION_CONSUMER_GROUP", "remediation-executors"),
             remediation_dead_letter_stream=get("REMEDIATION_DEAD_LETTER_STREAM", "remediation.approved.dead-letter"),
             remediation_executor=get("REMEDIATION_EXECUTOR", "simulated").lower(),
+            remediation_restart_targets=parse_restart_targets(env.get("REMEDIATION_RESTART_TARGETS", "")),
+            remediation_restart_token_file=get("REMEDIATION_RESTART_TOKEN_FILE",
+                                               "/run/secrets/checkout-demo-restart-token"),
+            remediation_restart_timeout_s=float(get("REMEDIATION_RESTART_TIMEOUT_S", "60")),
+            remediation_restart_cooldown_s=float(get("REMEDIATION_RESTART_COOLDOWN_S", "300")),
+            remediation_verify_timeout_s=float(get("REMEDIATION_VERIFY_TIMEOUT_S", "300")),
             simulated_executor_fail_actions=parse_action_list(env.get("SIMULATED_EXECUTOR_FAIL_ACTIONS", "")),
         )
 
@@ -270,3 +306,35 @@ def parse_action_list(raw: str) -> tuple[str, ...]:
     duplicates removed (first occurrence kept)."""
     actions = (part.strip().upper() for part in raw.split(","))
     return tuple(dict.fromkeys(action for action in actions if action))
+
+
+def parse_restart_targets(raw: str) -> tuple[tuple[str, str], ...]:
+    """'checkout-demo=http://checkout-demo:8090,other=http://other:80' -> (("checkout-demo", "http://..."), ...).
+
+    ValueError for anything but serviceName=http(s)://<compose service>[:port]: no credentials, path, query or
+    fragment, no IP address, no localhost, no name with a dot. The messages do not repeat the URL, which could
+    contain credentials by mistake."""
+    targets: dict[str, str] = {}
+    for number, entry in enumerate((part.strip() for part in raw.split(",")), start=1):
+        if not entry:
+            continue
+        where = f"REMEDIATION_RESTART_TARGETS entry {number}"
+        service, separator, url = (part.strip() for part in entry.partition("="))
+        if not separator or not _SERVICE_NAME.fullmatch(service):
+            raise ValueError(f"{where} must look like serviceName=http://host:port")
+        if service in targets:
+            raise ValueError(f"{where} repeats the service '{service}'")
+        try:
+            parts = urlsplit(url)
+            host, port = parts.hostname or "", parts.port
+        except ValueError:
+            raise ValueError(f"{where} ('{service}') has an invalid URL") from None
+        if (parts.scheme not in ("http", "https") or "@" in parts.netloc or parts.path not in ("", "/")
+                or "?" in url or "#" in url or port == 0 or any(ch.isspace() for ch in url)):
+            raise ValueError(f"{where} ('{service}') must be a plain http(s)://host:port URL without credentials, "
+                             "path or query")
+        if not _COMPOSE_HOST.fullmatch(host) or host == "localhost":
+            raise ValueError(f"{where} ('{service}') must use the host name of a Compose service, not an IP address, "
+                             "localhost or a name with a dot")
+        targets[service] = f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+    return tuple(targets.items())

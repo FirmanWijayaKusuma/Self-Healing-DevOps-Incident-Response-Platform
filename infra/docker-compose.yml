@@ -73,8 +73,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
-  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V7).
-  # One process, two consumers: incident.created -> investigations, remediation.approved -> simulated execution.
+  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V10).
+  # One process, three loops: incident.created -> investigations, remediation.approved -> execution (simulated
+  # unless REMEDIATION_EXECUTOR=hybrid), and the recovery verifier. It never gets the Docker socket.
   ai-agent-worker:
     profiles: ["worker"]
     build:
@@ -109,10 +110,20 @@ services:
       AI_PRICE_CACHED_INPUT_PER_MTOK_USD: ${AI_PRICE_CACHED_INPUT_PER_MTOK_USD:-}
       AI_PRICE_OUTPUT_PER_MTOK_USD: ${AI_PRICE_OUTPUT_PER_MTOK_USD:-}
       REMEDIATION_PROPOSAL_TTL_HOURS: ${REMEDIATION_PROPOSAL_TTL_HOURS:-24}  # hours a remediation proposal can be approved
-      # Execution of APPROVED proposals (stream remediation.approved, group remediation-executors). Only the
-      # simulated executor exists: it never touches real infrastructure. Any other value stops the worker at startup.
+      # Execution of APPROVED proposals (stream remediation.approved, group remediation-executors). simulated: nothing
+      # real is touched. hybrid: RESTART_SERVICE of the services in REMEDIATION_RESTART_TARGETS really restarts them
+      # through their own admin endpoint; the rest stays simulated. Any other value stops the worker at startup.
       REMEDIATION_EXECUTOR: ${REMEDIATION_EXECUTOR:-simulated}
+      REMEDIATION_RESTART_TARGETS: ${REMEDIATION_RESTART_TARGETS:-}          # checkout-demo=http://checkout-demo:8090
+      REMEDIATION_RESTART_TOKEN_FILE: /run/secrets/checkout-demo-restart-token
+      REMEDIATION_RESTART_TIMEOUT_S: ${REMEDIATION_RESTART_TIMEOUT_S:-60}    # until the new process must be healthy
+      REMEDIATION_RESTART_COOLDOWN_S: ${REMEDIATION_RESTART_COOLDOWN_S:-300} # between two real restarts of a service
+      REMEDIATION_VERIFY_TIMEOUT_S: ${REMEDIATION_VERIFY_TIMEOUT_S:-300}     # the alert must resolve within this time
       SIMULATED_EXECUTOR_FAIL_ACTIONS: ${SIMULATED_EXECUTOR_FAIL_ACTIONS:-}  # e.g. SCALE_UP,CLEAR_CACHE: fail on purpose (demo)
+    volumes:
+      # Optional, only read in hybrid mode. Short syntax on purpose: a missing file must not stop the worker. Docker
+      # then creates an empty DIRECTORY with this name, so create the file before `up` (README, "Demo").
+      - ./secrets/checkout-demo-restart-token:/run/secrets/checkout-demo-restart-token:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -123,7 +134,7 @@ services:
       litellm:
         condition: service_healthy
         required: false                       # only when profile "ai" is active; placeholder mode needs no gateway
-    # Healthy = Redis reachable with both consumer groups AND PostgreSQL reachable with the tables of V3, V5, V6.
+    # Healthy = Redis reachable with both consumer groups AND PostgreSQL reachable with the tables of V3, V5, V6, V9, V10.
     # Both are mandatory for the worker (it reads from Redis and writes to PostgreSQL).
     healthcheck:
       test: ["CMD", "python", "-m", "agent_worker.health"]
@@ -132,7 +143,9 @@ services:
       retries: 3
       start_period: 20s
     restart: unless-stopped
-    stop_grace_period: 15s
+    # An idle worker stops at once. A restart in progress (REMEDIATION_RESTART_TIMEOUT_S, default 60 s) may finish;
+    # when it is killed instead, the execution ends as FAILED "interrupted; manual review required".
+    stop_grace_period: 75s
 
   # Opt-in (profile "ai"): LiteLLM gateway in front of the Gemini and DeepSeek APIs. Holds GEMINI_API_KEY and
   # DEEPSEEK_API_KEY; the worker only knows LITELLM_MASTER_KEY. Both come from the shell or infra/.env (git-ignored), never from the repo.
@@ -195,6 +208,11 @@ services:
       context: ../apps/checkout-demo
     environment:
       CHECKOUT_DEMO_TRAFFIC_RPS: ${CHECKOUT_DEMO_TRAFFIC_RPS:-5}   # internal checkouts per second, 0..50
+      CHECKOUT_DEMO_RESTART_TOKEN_FILE: /run/secrets/checkout-demo-restart-token
+    volumes:
+      # Token of POST /admin/restart. Without a usable file the admin endpoints answer 503 and the service runs
+      # normally (short syntax on purpose, see ai-agent-worker).
+      - ./secrets/checkout-demo-restart-token:/run/secrets/checkout-demo-restart-token:ro
     ports:
       - "127.0.0.1:${CHECKOUT_DEMO_PORT:-8090}:8090"   # chaos endpoints have no auth: loopback only
     healthcheck:
@@ -203,7 +221,10 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
-    restart: unless-stopped   # chaos state is in memory only: `restart checkout-demo` brings back a healthy service
+    # POST /admin/restart ends the process with exit code 75 and this policy starts the container again
+    # (`unless-stopped` restarts on every exit code; only an explicit `docker stop` keeps it down). The chaos state
+    # is in memory only, so a restart brings back a healthy service.
+    restart: unless-stopped
 
   prometheus:
     profiles: ["demo"]

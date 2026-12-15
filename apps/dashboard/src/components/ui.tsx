@@ -1,7 +1,7 @@
 // Small presentational pieces. Everything from the API is rendered as React text children (escaped), never
 // as HTML: titles, summaries and payloads come from alert sources and AI models.
 
-import type { JsonValue, ProposalStatus, RiskLevel, Severity } from '../api/types'
+import type { JsonValue, ProposalStatus, RiskLevel, Severity, VerificationStatus } from '../api/types'
 
 type Tone = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'gray'
 
@@ -18,6 +18,13 @@ const STATUS_TONE: Record<ProposalStatus, Tone> = {
   EXPIRED: 'gray',
 }
 
+const VERIFICATION_TONE: Record<VerificationStatus, Tone> = {
+  PENDING: 'blue',
+  RECOVERED: 'green',
+  NOT_RECOVERED: 'red',
+  NOT_APPLICABLE: 'gray',
+}
+
 export function SeverityBadge({ severity }: { severity: Severity }) {
   return <Badge tone={SEVERITY_TONE[severity]}>{severity}</Badge>
 }
@@ -28,6 +35,10 @@ export function RiskBadge({ risk }: { risk: RiskLevel }) {
 
 export function ProposalStatusBadge({ status }: { status: ProposalStatus }) {
   return <Badge tone={STATUS_TONE[status]}>{status}</Badge>
+}
+
+export function VerificationBadge({ status }: { status: VerificationStatus }) {
+  return <Badge tone={VERIFICATION_TONE[status]}>{status}</Badge>
 }
 
 export function ErrorMessage({ message }: { message: string | null }) {

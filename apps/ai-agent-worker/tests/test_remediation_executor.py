@@ -1,7 +1,7 @@
 """Remediation executor (Task 005b) without Docker: the simulated executor, its settings, the remediation.approved
 contract against core-api's Java record, the consumer's decisions with an in-memory repository (outages,
-invalid events, refusals), the two-thread run of main, and a static check that nothing in the worker package can
-reach real infrastructure. PostgreSQL behaviour is in test_remediation_execution_persistence.py.
+invalid events, refusals), the multi-thread run of main, and a static check that nothing in the worker package can
+reach processes, containers or clusters. Real restarts over HTTP are in test_http_restart.py. PostgreSQL behaviour is in test_remediation_execution_persistence.py.
 """
 
 from __future__ import annotations
@@ -171,9 +171,23 @@ def test_compose_and_env_example_ship_the_simulated_executor():
                    if "=" in line and not line.lstrip().startswith("#"))
     assert example["REMEDIATION_EXECUTOR"] == "simulated"
     assert example["SIMULATED_EXECUTOR_FAIL_ACTIONS"] == ""
-    settings = Settings.from_env({name: example[name] for name in
-                                  ("REMEDIATION_EXECUTOR", "SIMULATED_EXECUTOR_FAIL_ACTIONS")})
+    assert example["REMEDIATION_RESTART_TARGETS"] == ""
+    for name, default in (("REMEDIATION_RESTART_TIMEOUT_S", "60"), ("REMEDIATION_RESTART_COOLDOWN_S", "300"),
+                          ("REMEDIATION_VERIFY_TIMEOUT_S", "300")):
+        assert example[name] == default
+        assert f"{name}: ${{{name}:-{default}}}" in compose
+    assert "REMEDIATION_RESTART_TARGETS: ${REMEDIATION_RESTART_TARGETS:-}" in compose
+    settings = Settings.from_env({name: value for name, value in example.items() if "REMEDIATION" in name
+                                  or name.startswith("SIMULATED")})
     assert isinstance(build_executor(settings), SimulatedExecutor)
+
+
+def test_nothing_in_compose_mounts_the_docker_socket():
+    infra = Path(__file__).resolve().parents[3] / "infra"
+    compose = (infra / "docker-compose.yml").read_text(encoding="utf-8")
+    code = "\n".join(line.split(" #")[0] for line in compose.splitlines() if not line.lstrip().startswith("#"))
+    assert "docker.sock" not in code and "docker_engine" not in code and "DOCKER_HOST" not in code
+    assert "privileged" not in code and "pid: host" not in code
 
 
 def test_remediation_streams_must_differ_from_the_incident_streams():
@@ -248,13 +262,15 @@ class FakeExecutionRepository:
         self.executions: dict[uuid.UUID, dict[str, Any]] = {}  # proposal_id -> row
         self.unavailable = False
         self.audit: list[str] = []
+        self.cooldowns: list[float] = []
 
     def _guard(self) -> None:
         if self.unavailable:
             raise DatabaseUnavailableError("OperationalError: connection refused")
 
-    def claim(self, proposal_id, event_id, executor, validate) -> Claim:
+    def claim(self, proposal_id, event_id, executor, validate, cooldown_s=0) -> Claim:
         self._guard()
+        self.cooldowns.append(cooldown_s)
         existing = self.executions.get(proposal_id)
         if existing and existing["status"] != "RUNNING":
             return Claim(ClaimKind.ALREADY_FINISHED, existing["id"], self.proposal, status=existing["status"])
@@ -267,7 +283,8 @@ class FakeExecutionRepository:
             self.audit.append("EXECUTION_REFUSED")
             return Claim(ClaimKind.REFUSED, proposal=self.proposal, reason=reason)
         execution_id = uuid.uuid4()
-        self.executions[proposal_id] = {"id": execution_id, "status": "RUNNING", "event_id": event_id}
+        self.executions[proposal_id] = {"id": execution_id, "status": "RUNNING", "event_id": event_id,
+                                        "executor": executor}
         self.audit.append("EXECUTION_STARTED")
         return Claim(ClaimKind.CLAIMED, execution_id, self.proposal)
 
@@ -469,11 +486,14 @@ def test_run_consumers_returns_0_after_a_clean_stop():
 # ---- no real infrastructure -----------------------------------------------------------------------------------
 
 FORBIDDEN_MODULES = {"subprocess", "docker", "kubernetes", "paramiko", "fabric", "ansible", "pexpect", "sh"}
-# Modules on the execution path may not even reach the network.
-EXECUTION_MODULES = ("executor.py", "remediation_executor.py", "execution_store.py", "enqueue_approved.py")
-NETWORK_MODULES = {"httpx", "requests", "urllib", "http", "socket", "aiohttp"}
+# The only modules that may use httpx: the restart of allowlisted services and the LiteLLM client.
+HTTPX_MODULES = {"http_restart.py", "ai_processor.py"}
+# No other HTTP or socket client anywhere. config.py: urllib.parse (parses URLs) and socket.gethostname().
+NETWORK_MODULES = {"httpx", "requests", "urllib", "urllib3", "http", "socket", "aiohttp", "websockets"}
+NETWORK_EXCEPTIONS = {"config.py": {"urllib", "socket"}}
 FORBIDDEN_CALLS = {("os", "system"), ("os", "popen"), ("os", "execv"), ("os", "execvp"), ("os", "spawnl"),
-                   ("os", "fork")}
+                   ("os", "fork"), ("os", "posix_spawn"), ("os", "kill"), ("asyncio", "create_subprocess_exec"),
+                   ("asyncio", "create_subprocess_shell"), ("socket", "socket"), ("socket", "create_connection")}
 
 
 def imported_roots(tree: ast.AST) -> set[str]:
@@ -499,10 +519,17 @@ def test_worker_package_never_imports_process_container_or_cluster_clients():
                 assert (node.value.id, node.attr) not in FORBIDDEN_CALLS, f"{module.name}: {node.value.id}.{node.attr}"
 
 
-def test_execution_path_has_no_network_client():
-    for name in EXECUTION_MODULES:
-        roots = imported_roots(ast.parse((PACKAGE / name).read_text(encoding="utf-8")))
-        assert not roots & NETWORK_MODULES, name
+def test_httpx_is_used_by_two_modules_and_no_other_network_client_by_any():
+    users = set()
+    for module in sorted(PACKAGE.glob("*.py")):
+        roots = imported_roots(ast.parse(module.read_text(encoding="utf-8")))
+        if "httpx" in roots:
+            users.add(module.name)
+        others = roots & NETWORK_MODULES - {"httpx"} - NETWORK_EXCEPTIONS.get(module.name, set())
+        assert not others, f"{module.name}: {others}"
+    assert users == HTTPX_MODULES
+    config = (PACKAGE / "config.py").read_text(encoding="utf-8")
+    assert "from urllib.parse import urlsplit" in config and "urllib.request" not in config
 
 
 def test_static_check_detects_forbidden_imports():

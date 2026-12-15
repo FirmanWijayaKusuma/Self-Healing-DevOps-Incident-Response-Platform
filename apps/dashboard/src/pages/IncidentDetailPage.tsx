@@ -6,6 +6,7 @@ import type {
   Investigation,
   RemediationExecution,
   RemediationProposal,
+  RemediationVerification,
 } from '../api/types'
 import { canDecide, useMe } from '../auth/AuthContext'
 import {
@@ -17,12 +18,15 @@ import {
   RiskBadge,
   SeverityBadge,
   Time,
+  VerificationBadge,
 } from '../components/ui'
 import { Link } from '../router'
 import { DecisionPanel, type Decision } from './DecisionPanel'
 
 export const EXECUTION_POLL_MS = 2_000
-export const EXECUTION_POLL_TIMEOUT_MS = 60_000
+// Longer than a real restart may take (REMEDIATION_RESTART_TIMEOUT_S, default 60 s).
+export const EXECUTION_POLL_TIMEOUT_MS = 90_000
+export const VERIFICATION_POLL_MS = 5_000
 
 interface Detail {
   incident: Incident
@@ -70,6 +74,30 @@ function without<T>(record: Record<string, T>, key: string): Record<string, T> {
   return copy
 }
 
+const VERIFICATION_TEXT: Record<RemediationVerification['status'], string> = {
+  PENDING: 'waiting for the alert to resolve',
+  RECOVERED: 'the alert resolved after the restart',
+  NOT_RECOVERED: 'the alert did not resolve in time; escalate',
+  NOT_APPLICABLE: 'no alert to verify against',
+}
+
+function Verification({ verification }: { verification: RemediationVerification }) {
+  return (
+    <p aria-label="Recovery verification">
+      Recovery: <VerificationBadge status={verification.status} />{' '}
+      <span className="muted">
+        {VERIFICATION_TEXT[verification.status]}
+        {verification.checkedAt && (
+          <>
+            {' '}
+            · checked <Time value={verification.checkedAt} />
+          </>
+        )}
+      </span>
+    </p>
+  )
+}
+
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms)
@@ -108,7 +136,7 @@ export function IncidentDetailPage({ id }: { id: string }) {
     reload()
   }, [reload])
 
-  /** After an approval: poll the execution until SUCCEEDED / FAILED, for at most 60 s. */
+  /** After an approval: poll the execution until SUCCEEDED / FAILED, for at most EXECUTION_POLL_TIMEOUT_MS. */
   const watchExecution = useCallback(
     async (proposalId: string) => {
       setWatching((previous) => ({ ...previous, [proposalId]: 'waiting' }))
@@ -144,11 +172,40 @@ export function IncidentDetailPage({ id }: { id: string }) {
     [reload, isMounted],
   )
 
+  // Open recovery verifications (also those found when the page loads): poll until the worker has decided. A failed
+  // poll is simply followed by the next one.
+  const pendingVerifications = Object.values(detail?.executions ?? {})
+    .filter((execution) => execution?.verification?.status === 'PENDING')
+    .map((execution) => execution?.proposalId)
+    .sort()
+    .join(',')
+
+  useEffect(() => {
+    if (!pendingVerifications) return undefined
+    const poll = async (proposalId: string) => {
+      try {
+        const execution = await api.execution(proposalId)
+        if (!isMounted() || execution.verification?.status === 'PENDING') return
+        setDetail((previous) =>
+          previous ? { ...previous, executions: { ...previous.executions, [proposalId]: execution } } : previous,
+        )
+        reload() // the audit log and the alert changed too
+      } catch {
+        // keep polling
+      }
+    }
+    const timer = setInterval(() => {
+      for (const proposalId of pendingVerifications.split(',')) void poll(proposalId)
+    }, VERIFICATION_POLL_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [pendingVerifications, reload, isMounted])
+
   const onDecided = (decision: Decision, updated: RemediationProposal) => {
-    setNotices((previous) => ({
-      ...previous,
-      [updated.id]: decision === 'approve' ? 'Approved. Waiting for the simulated execution…' : 'Rejected.',
-    }))
+    setNotices((previous) =>
+      decision === 'approve' ? without(previous, updated.id) : { ...previous, [updated.id]: 'Rejected.' },
+    )
     reload()
     if (decision === 'approve') {
       void watchExecution(updated.id)
@@ -253,7 +310,10 @@ export function IncidentDetailPage({ id }: { id: string }) {
         <ul className="cards">
           {proposals.map((proposal) => {
             const execution = executions[proposal.id] ?? null
-            const watch = watching[proposal.id]
+            const finished = execution !== null && execution.status !== 'RUNNING'
+            // A final result ends every "waiting" message, whichever request brought it.
+            const watch = finished ? undefined : watching[proposal.id]
+            const notice = notices[proposal.id] ?? (watch === 'waiting' && 'Approved. Waiting for the execution…')
             return (
               <li key={proposal.id} className="card" aria-label={`Proposal ${proposal.actionType}`}>
                 <h3>
@@ -280,9 +340,9 @@ export function IncidentDetailPage({ id }: { id: string }) {
                     </>
                   )}
                 </dl>
-                {notices[proposal.id] && (
+                {notice && (
                   <p className="notice" role="status">
-                    {notices[proposal.id]}
+                    {notice}
                   </p>
                 )}
                 {proposal.status === 'APPROVED' && (
@@ -314,6 +374,7 @@ export function IncidentDetailPage({ id }: { id: string }) {
                         </p>
                         {execution.result && <JsonText value={execution.result} />}
                         {execution.error && <p className="error">{execution.error}</p>}
+                        {execution.verification && <Verification verification={execution.verification} />}
                       </>
                     ) : (
                       <p className="muted">Not executed yet.</p>

@@ -250,7 +250,7 @@ def test_problems_never_contain_values_from_the_answer():
 # ---- the AI processor ---------------------------------------------------------------------------------------
 
 def test_prompt_describes_the_catalog_and_the_version_changed():
-    assert PROMPT_VERSION == "v3"
+    assert PROMPT_VERSION == "v4"
     assert '"proposedActions": array of at most 3' in SYSTEM_PROMPT
     for action_type, spec in CATALOG.items():
         assert f"{action_type} (risk {spec.risk})" in SYSTEM_PROMPT

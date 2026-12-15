@@ -8,6 +8,7 @@ export type InvestigationFilter = InvestigationStatus | 'PENDING'
 export type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH'
 export type ProposalStatus = 'PROPOSED' | 'APPROVED' | 'REJECTED' | 'EXPIRED'
 export type ExecutionStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED'
+export type VerificationStatus = 'PENDING' | 'RECOVERED' | 'NOT_RECOVERED' | 'NOT_APPLICABLE'
 
 /** A JSON value as stored in jsonb columns (raw payload, parameters, details, results). */
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
@@ -97,6 +98,13 @@ export interface RemediationProposal {
   updatedAt: string
 }
 
+/** Did the incident's alert resolve after a successful restart? Decided by the worker. */
+export interface RemediationVerification {
+  status: VerificationStatus
+  checkedAt: string | null
+  details: JsonObject
+}
+
 export interface RemediationExecution {
   id: string
   proposalId: string
@@ -109,6 +117,8 @@ export interface RemediationExecution {
   finishedAt: string | null
   createdAt: string
   updatedAt: string
+  /** Only for a successful RESTART_SERVICE. */
+  verification: RemediationVerification | null
 }
 
 export interface AuditLogEntry {

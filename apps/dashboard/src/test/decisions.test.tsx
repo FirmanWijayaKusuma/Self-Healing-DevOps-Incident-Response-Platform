@@ -156,6 +156,7 @@ describe('approve / reject', () => {
       finishedAt: '2026-12-14T10:05:01Z',
       createdAt: '2026-12-14T10:05:00Z',
       updatedAt: '2026-12-14T10:05:01Z',
+      verification: null,
     }
     server.use(
       http.post(`${API}/remediations/:id/approve`, () => {
@@ -184,6 +185,54 @@ describe('approve / reject', () => {
     expect(await updated.findByText('SUCCEEDED')).toBeInTheDocument()
     expect(updated.getByText(/"simulated": true/)).toBeInTheDocument()
     expect(polls).toBeGreaterThan(0)
+    expect(updated.queryByLabelText('Recovery verification')).not.toBeInTheDocument()
     expect(updated.queryByRole('button', { name: 'Approve…' })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['SUCCEEDED', 'RECOVERED'],
+    ['FAILED', null],
+  ] as const)('removes the waiting banner once the execution has %s', async (status, verified) => {
+    let approved = false
+    let finish = () => {}
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const decided = proposal({ status: 'APPROVED', decidedBy: 'alice', decidedAt: '2026-12-14T10:05:00Z' })
+    const execution: RemediationExecution = {
+      id: '66666666-6666-4666-8666-666666666666',
+      proposalId: PROPOSAL_ID,
+      eventId: '77777777-7777-4777-8777-777777777777',
+      status,
+      executor: 'http-restart-v1',
+      result: status === 'SUCCEEDED' ? { restarted: true } : null,
+      error: status === 'FAILED' ? 'restart cooldown active' : null,
+      startedAt: '2026-12-14T10:05:00Z',
+      finishedAt: '2026-12-14T10:05:06Z',
+      createdAt: '2026-12-14T10:05:00Z',
+      updatedAt: '2026-12-14T10:05:06Z',
+      verification: verified && { status: verified, checkedAt: '2026-12-14T10:07:00Z', details: {} },
+    }
+    server.use(
+      http.post(`${API}/remediations/:id/approve`, () => {
+        approved = true
+        return HttpResponse.json(decided)
+      }),
+      http.get(`${API}/incidents/:id/remediations`, () => HttpResponse.json([approved ? decided : proposal()])),
+      http.get(`${API}/remediations/:id/execution`, async () => {
+        await finished
+        return HttpResponse.json(execution)
+      }),
+    )
+    const { user } = renderApp({ token: APPROVER_TOKEN, path: DETAIL })
+
+    const scaleUp = await card('SCALE_UP')
+    await user.click(scaleUp.getByRole('button', { name: 'Approve…' }))
+    await user.click(scaleUp.getByRole('button', { name: 'Confirm approval' }))
+    expect(await screen.findByText('Approved. Waiting for the execution…')).toBeInTheDocument()
+
+    finish()
+    expect(await screen.findByText(status)).toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for the execution/)).not.toBeInTheDocument()
   })
 })

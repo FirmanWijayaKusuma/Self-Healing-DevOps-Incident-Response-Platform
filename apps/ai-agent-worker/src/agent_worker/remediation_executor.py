@@ -1,6 +1,6 @@
 """Consumer of `remediation.approved` (consumer group `remediation-executors`): runs APPROVED remediation actions
-with the configured executor. Only the simulated executor exists (agent_worker.executor); nothing here touches
-real infrastructure.
+with the configured executor: simulated by default, or a real restart through the service's own admin endpoint for
+allowlisted services (REMEDIATION_EXECUTOR=hybrid, see agent_worker.executor).
 
 Per stream entry:
   1. invalid envelope/payload -> dead-letter (`remediation.approved.dead-letter`) and XACK, nothing else;
@@ -11,9 +11,12 @@ Per stream entry:
                                                        EXECUTION_FAILED, XACK; the action is NOT run again;
        - proposal missing, not APPROVED, parameters failing the catalog, or the event not matching the stored
          proposal -> audit EXECUTION_REFUSED, then dead-letter + XACK, no execution;
+       - a real restart while the service is in its restart cooldown -> FAILED "restart cooldown active" + audit
+         EXECUTION_FAILED, XACK, no execution;
        - otherwise INSERT the RUNNING row + audit EXECUTION_STARTED (the claim), committed BEFORE execution;
   4. run the executor (an exception is a FAILED execution, never a retry);
-  5. RUNNING -> SUCCEEDED/FAILED + audit EXECUTION_SUCCEEDED/EXECUTION_FAILED in one transaction, then XACK.
+  5. RUNNING -> SUCCEEDED/FAILED + audit EXECUTION_SUCCEEDED/EXECUTION_FAILED (+ the recovery verification of a
+     restart) in one transaction, then XACK.
 
 Redis/PostgreSQL outages (before the claim) leave the entry pending and are retried by the shared run loop
 (ReconnectingConsumer) with backoff; the executor is not called. An outage AFTER the executor ran but before
@@ -34,7 +37,7 @@ import redis
 
 from agent_worker.config import Settings
 from agent_worker.execution_store import Claim, ClaimKind, ExecutionRepository, StoredProposal
-from agent_worker.executor import ExecutionFailedError, ExecutionRequest, RemediationExecutor
+from agent_worker.executor import ExecutionFailedError, ExecutionRequest, ExecutorRouter, RemediationExecutor
 from agent_worker.models import (
     InvalidEventError,
     RemediationApprovedEvent,
@@ -51,6 +54,7 @@ log = logging.getLogger(__name__)
 class ExecutionOutcome(StrEnum):
     SUCCEEDED = "succeeded"        # executed, SUCCEEDED stored, acknowledged
     FAILED = "failed"              # executed, FAILED stored (executor error), acknowledged
+    COOLDOWN = "cooldown"          # service restarted too recently: FAILED stored, acknowledged, not executed
     DUPLICATE = "duplicate"        # the proposal already has a finished execution: acknowledged, not executed
     INTERRUPTED = "interrupted"    # stale RUNNING execution closed as FAILED: acknowledged, not executed
     REJECTED = "rejected"          # invalid event or refused proposal: dead-lettered and acknowledged
@@ -90,14 +94,14 @@ class RemediationExecutionConsumer(ReconnectingConsumer):
         self,
         client: redis.Redis,
         settings: Settings,
-        executor: RemediationExecutor,
+        executor: ExecutorRouter,
         repository: ExecutionRepository,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._redis = client
         # stream_key / consumer_group / dead_letter_stream now name the remediation streams (shared run loop).
         self._settings = settings.for_remediation_executor()
-        self._executor = executor
+        self._router = executor
         self._repository = repository
         self._clock = clock
         self._ready = False
@@ -110,7 +114,7 @@ class RemediationExecutionConsumer(ReconnectingConsumer):
         return f"{self._settings.key_prefix}:remediation-lock:{proposal_id}"
 
     def check_ready(self) -> None:
-        """Readiness: Redis reachable + consumer group present, PostgreSQL reachable + migrated (V6)."""
+        """Readiness: Redis reachable + consumer group present, PostgreSQL reachable + migrated (V10)."""
         self._redis.ping()
         self.ensure_group()
         self._repository.check_ready()
@@ -145,19 +149,22 @@ class RemediationExecutionConsumer(ReconnectingConsumer):
 
         proposal_id, event_id = event.payload.proposal_id, event.envelope.event_id
         lock_key = self.lock_key(str(proposal_id))
-        if not self._redis.set(lock_key, self._settings.consumer_name, nx=True, px=self._settings.lock_ttl_ms):
+        if not self._redis.set(lock_key, self._settings.consumer_name, nx=True,
+                               px=self._settings.execution_lock_ttl_ms):
             log.info("proposal is being executed elsewhere, leaving pending proposal_id=%s entry_id=%s",
                      proposal_id, entry_id)
             return ExecutionOutcome.IN_PROGRESS
         try:
-            claim = self._repository.claim(proposal_id, event_id, self._executor.name,
-                                           lambda proposal: refusal_reason(proposal, event))
-            return self._after_claim(entry_id, fields, event, claim)
+            # Chosen from the event; the claim refuses an event that differs from the stored proposal.
+            executor = self._router.select(event.payload.action_type, event.payload.parameters)
+            claim = self._repository.claim(proposal_id, event_id, executor.name,
+                                           lambda proposal: refusal_reason(proposal, event), executor.cooldown_s)
+            return self._after_claim(entry_id, fields, event, claim, executor)
         finally:
             self._redis.delete(lock_key)
 
     def _after_claim(self, entry_id: str, fields: Mapping[str, str], event: RemediationApprovedEvent,
-                     claim: Claim) -> ExecutionOutcome:
+                     claim: Claim, executor: RemediationExecutor) -> ExecutionOutcome:
         proposal_id, event_id = event.payload.proposal_id, event.envelope.event_id
         if claim.kind is ClaimKind.ALREADY_FINISHED:
             self._ack(entry_id)
@@ -169,6 +176,11 @@ class RemediationExecutionConsumer(ReconnectingConsumer):
             log.warning("interrupted execution closed as FAILED, not re-run (manual review required) "
                         "proposal_id=%s execution_id=%s event_id=%s", proposal_id, claim.execution_id, event_id)
             return ExecutionOutcome.INTERRUPTED
+        if claim.kind is ClaimKind.COOLDOWN:
+            self._ack(entry_id)
+            log.warning("remediation not executed proposal_id=%s execution_id=%s: %s", proposal_id,
+                        claim.execution_id, claim.reason)
+            return ExecutionOutcome.COOLDOWN
         if claim.kind is ClaimKind.REFUSED:
             self._dead_letter(entry_id, fields, "execution-refused", claim.reason or "refused", event=event)
             return ExecutionOutcome.REJECTED
@@ -178,22 +190,23 @@ class RemediationExecutionConsumer(ReconnectingConsumer):
         request = ExecutionRequest(proposal_id=proposal.id, incident_id=proposal.incident_id,
                                    action_type=proposal.action_type, parameters=dict(proposal.parameters),
                                    risk_level=proposal.risk_level)
-        result, error = self._execute(request)
-        finished = self._repository.finish(claim.execution_id, proposal, event_id, self._executor.name, result,
-                                           error)
+        result, error = self._execute(executor, request)
+        finished = self._repository.finish(claim.execution_id, proposal, event_id, executor.name, result, error)
         self._ack(entry_id)
         if not finished:
             log.warning("execution was closed by another delivery before it finished proposal_id=%s "
                         "execution_id=%s", proposal_id, claim.execution_id)
         log.info("remediation executed status=%s action=%s proposal_id=%s execution_id=%s executor=%s",
                  "FAILED" if error is not None else "SUCCEEDED", proposal.action_type, proposal_id,
-                 claim.execution_id, self._executor.name)
+                 claim.execution_id, executor.name)
         return ExecutionOutcome.FAILED if error is not None else ExecutionOutcome.SUCCEEDED
 
-    def _execute(self, request: ExecutionRequest) -> tuple[dict[str, Any] | None, str | None]:
+    @staticmethod
+    def _execute(executor: RemediationExecutor,
+                 request: ExecutionRequest) -> tuple[dict[str, Any] | None, str | None]:
         """(result, None) or (None, error). Any executor exception is a FAILED execution, never a retry."""
         try:
-            return self._executor.execute(request), None
+            return executor.execute(request), None
         except ExecutionFailedError as exc:
             return None, str(exc)
         except Exception as exc:  # noqa: BLE001 - an executor bug must not leave the claim RUNNING

@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Remediation proposals, their execution and their audit log. Approving records a human decision and queues a
- * {@code remediation.approved} event (outbox); the worker's simulated executor runs it, core-api never does.
+ * {@code remediation.approved} event (outbox); the worker's executor runs it, core-api never does.
  * The actor of a decision is the owner of the API token (SecurityConfig: APPROVER or ADMIN); the body carries only
  * the optional {@code reason}.
  */
@@ -65,7 +65,7 @@ public class RemediationController {
         return service.auditLog(id);
     }
 
-    /** Read-only: the worker's executor writes executions. 404 until the proposal has one. */
+    /** Read-only: the worker writes executions and their recovery verification. 404 until there is an execution. */
     @GetMapping("/api/v1/remediations/{id}/execution")
     public RemediationExecution execution(@PathVariable UUID id) {
         return service.execution(id);

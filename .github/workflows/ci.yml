@@ -80,6 +80,30 @@ jobs:
           print("demo: loopback ports, pinned images, token as a read-only file")
           '
 
+      - name: Remediation is simulated by default, the restart token is a read-only file, no service gets the Docker socket
+        run: |
+          docker compose --env-file infra/.env.example -f infra/docker-compose.yml \
+            --profile worker --profile ai --profile ui --profile demo config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          worker = services["ai-agent-worker"]["environment"]
+          assert worker["REMEDIATION_EXECUTOR"] == "simulated", worker["REMEDIATION_EXECUTOR"]
+          assert not worker["REMEDIATION_RESTART_TARGETS"], worker["REMEDIATION_RESTART_TARGETS"]
+          target = "/run/secrets/checkout-demo-restart-token"
+          users = []
+          for name, service in services.items():
+              assert not service.get("privileged"), name
+              for volume in service.get("volumes") or []:
+                  assert "docker.sock" not in json.dumps(volume) and "docker_engine" not in json.dumps(volume), name
+                  if volume["target"] == target:
+                      assert volume["type"] == "bind" and volume.get("read_only"), (name, volume)
+                      users.append(name)
+          assert sorted(users) == ["ai-agent-worker", "checkout-demo"], users
+          assert services["checkout-demo"]["restart"] == "unless-stopped"
+          print("remediation: simulated by default, restart token read-only, no Docker socket")
+          '
+
       - name: Default profile starts only postgres and redis
         run: |
           services="$(docker compose -f infra/docker-compose.yml config --services | sort | xargs)"
@@ -138,7 +162,7 @@ jobs:
           --expect InvestigationIntegrationTest=9
           --expect AiUsageIntegrationTest=7
           --expect RemediationIntegrationTest=12
-          --expect RemediationExecutionIntegrationTest=6
+          --expect RemediationExecutionIntegrationTest=8
           --expect HealthIntegrationTest=3
           --expect HealthWithoutRedisIntegrationTest=3
           --expect SecurityIntegrationTest=67
@@ -192,6 +216,7 @@ jobs:
       - name: python -m pytest
         env:
           PROCESSOR_MODE: placeholder
+          REMEDIATION_EXECUTOR: simulated   # no real restart in CI; HttpRestartExecutor runs against fake servers
           GEMINI_API_KEY: ""
           LITELLM_MASTER_KEY: ""
         run: python -m pytest --junitxml=test-results/junit.xml
@@ -207,6 +232,8 @@ jobs:
           --expect tests.test_ai_usage_persistence=11
           --expect tests.test_remediation_persistence=10
           --expect tests.test_remediation_execution_persistence=14
+          --expect tests.test_remediation_verification_persistence=26
+          --expect tests.test_http_restart=88
           --expect tests.test_enqueue_approved=5
           test-results/junit.xml
 
@@ -250,6 +277,7 @@ jobs:
         run: >-
           python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
           --expect tests.test_app=46
+          --expect tests.test_admin=39
           test-results/junit.xml
 
   # Prometheus and Alertmanager configuration, checked with the tools of the SAME images Compose runs (the image

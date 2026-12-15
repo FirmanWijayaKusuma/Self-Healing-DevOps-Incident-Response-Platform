@@ -51,7 +51,11 @@ def new_incident_envelope(**payload_overrides: Any) -> dict[str, Any]:
 
 
 class RealNetworkCallError(AssertionError):
-    """A test tried to reach a real LiteLLM gateway / Gemini."""
+    """A test tried to reach a real LiteLLM gateway / Gemini, or a real service."""
+
+
+# Ports on 127.0.0.1 of fake servers that a test started itself (test_http_restart.py); the only real HTTP allowed.
+LOCAL_FAKE_SERVERS: set[int] = set()
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +64,11 @@ def _no_real_llm_calls(monkeypatch):
     Guarantees that neither CI nor a local run with GEMINI_API_KEY set can call Gemini."""
     import httpx
 
+    send = httpx.HTTPTransport.handle_request
+
     def refuse(self, request):
+        if request.url.host == "127.0.0.1" and request.url.port in LOCAL_FAKE_SERVERS:
+            return send(self, request)
         raise RealNetworkCallError(f"real HTTP call attempted in a test: {request.method} {request.url.host}")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)

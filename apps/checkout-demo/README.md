@@ -7,7 +7,7 @@ business logic: it exposes Prometheus metrics and chaos switches that make those
 
 | Method | Path | Notes |
 |--------|------|-------|
-| GET | `/healthz` | `200 {"status":"ok"}`, or `503` while the `unhealthy` switch is on (Docker healthcheck) |
+| GET | `/healthz` | `200 {"status":"ok","bootId","startedAt"}`, or `503` while the `unhealthy` switch is on (Docker healthcheck) |
 | GET | `/metrics` | Prometheus text format |
 | POST | `/checkout` | One fake checkout: `200 {"status":"ok","orderId"}` or `500` when chaos makes it fail |
 | GET | `/chaos` | Current switches: `{"error_rate", "latency_ms", "unhealthy"}` |
@@ -15,6 +15,8 @@ business logic: it exposes Prometheus metrics and chaos switches that make those
 | POST | `/chaos/latency` | `{"ms": 0..5000}`: latency added to every checkout |
 | POST | `/chaos/unhealthy` | `{"enabled": true\|false}`: `/healthz` answers 503 |
 | POST | `/chaos/reset` | Back to a healthy service |
+| GET | `/admin/info` | Token required: `{"bootId","startedAt","uptimeSeconds"}` |
+| POST | `/admin/restart` | Token required: `202 {"bootId","restarting":true}`, then the process exits |
 
 Values outside these ranges, of the wrong JSON type (`"0.5"`, `true` for a number), extra fields or broken
 JSON answer `400` and change nothing. Error messages name the field, never echo the input.
@@ -26,6 +28,21 @@ service. Nothing is written to disk.
 The chaos is simulated: latency is an `asyncio.sleep` (no CPU, no memory) and errors are a random draw. There
 is no real memory leak, CPU burn or crash. The chaos endpoints have no authentication: the port is published on
 `127.0.0.1` only, for a local demo.
+
+## Restart
+
+`POST /admin/restart` ends the process; the container's restart policy starts it again, with a new `bootId` and
+without any chaos. Nothing needs the Docker socket.
+
+- Both admin endpoints need `Authorization: Bearer <token>`. The token is the content of
+  `CHECKOUT_DEMO_RESTART_TOKEN_FILE` (default `/run/secrets/checkout-demo-restart-token`; in Compose the read-only
+  mount of `infra/secrets/checkout-demo-restart-token`). How to create it: root README, "Demo: self-healing loop".
+- `503`: no usable token file (missing, empty, a directory, not printable ASCII). The service itself runs normally.
+- `401`: wrong or missing token. Neither the token nor the header is logged.
+- `409`: the process runs for less than 30 s, or a restart is already in progress.
+- `202`: the response is sent, then after 0.5 s uvicorn shuts down gracefully (at most 5 s for open requests) and the
+  process exits with code **75**. Compose uses `restart: unless-stopped`, which restarts on every exit code; a
+  non-zero code also works with `on-failure`. Without a restart policy (e.g. run from a shell) the service stays down.
 
 ## Traffic
 

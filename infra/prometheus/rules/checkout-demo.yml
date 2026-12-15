@@ -1,6 +1,7 @@
 # Alert rules for checkout-demo (Task 008). Every alert carries service="checkout-demo": core-api uses that label as
 # the incident's serviceName and skips alerts without it. severity maps to the incident severity
-# (critical -> CRITICAL, warning -> MEDIUM). Unit tests: infra/prometheus/tests/checkout-demo-test.yml.
+# (critical -> CRITICAL, warning -> MEDIUM). `description` and `runbook` reach the AI investigation (sanitized, at
+# most 500 characters each). Unit tests: infra/prometheus/tests/checkout-demo-test.yml.
 groups:
   - name: checkout-demo
     rules:
@@ -18,6 +19,7 @@ groups:
         annotations:
           summary: "checkout-demo error rate above 20%"
           description: "{{ $value | humanizePercentage }} of checkouts failed over the last minute (threshold 20%)."
+          runbook: "Known remediation: restarting checkout-demo clears in-memory faults. Restart first; escalate if the error rate returns within 10 minutes."
 
       - alert: CheckoutDemoHighLatency
         expr: |
@@ -31,6 +33,7 @@ groups:
         annotations:
           summary: "checkout-demo p95 latency above 1 s"
           description: "95th percentile checkout latency is {{ $value | humanizeDuration }} over the last minute (threshold 1s)."
+          runbook: "Known remediation: restarting checkout-demo clears in-memory latency faults. Restart first; escalate if the latency returns within 10 minutes."
 
       - alert: CheckoutDemoDown
         expr: up{job="checkout-demo"} == 0
@@ -41,3 +44,4 @@ groups:
         annotations:
           summary: "checkout-demo is down"
           description: "Prometheus cannot scrape {{ $labels.instance }}."
+          runbook: "The container restart policy normally brings checkout-demo back by itself within seconds. If it stays down, a restart request cannot reach it: check the container state and logs, then escalate."

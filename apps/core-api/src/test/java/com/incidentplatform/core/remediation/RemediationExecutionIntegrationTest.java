@@ -2,6 +2,7 @@ package com.incidentplatform.core.remediation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -50,6 +51,11 @@ class RemediationExecutionIntegrationTest {
     private static final String INSERT_EXECUTION = """
             INSERT INTO remediation_executions (id, proposal_id, event_id, status, executor, result, error, finished_at)
             VALUES (?, ?, ?, ?, 'simulated-v1', ?::jsonb, ?, CASE WHEN ? = 'RUNNING' THEN NULL ELSE now() END)
+            """;
+
+    private static final String INSERT_VERIFICATION = """
+            INSERT INTO remediation_verifications (id, execution_id, incident_id, status, deadline_at)
+            VALUES (?, ?, ?, ?, now() + interval '5 minutes')
             """;
 
     @Autowired
@@ -239,7 +245,61 @@ class RemediationExecutionIntegrationTest {
                 .andExpect(jsonPath("$.result.replicas").value(3))
                 .andExpect(jsonPath("$.error").isEmpty())
                 .andExpect(jsonPath("$.startedAt").isNotEmpty())
-                .andExpect(jsonPath("$.finishedAt").isNotEmpty());
+                .andExpect(jsonPath("$.finishedAt").isNotEmpty())
+                // Additive (Task 009): present, null when the execution has no recovery verification.
+                .andExpect(jsonPath("$.verification").value(nullValue()))
+                .andExpect(jsonPath("$.length()").value(12));
+    }
+
+    @Test
+    void executionShowsItsRecoveryVerification() throws Exception {
+        UUID id = proposal("RESTART_SERVICE", "{\"targetService\":\"checkout\"}", "MEDIUM", "24 hours");
+        UUID executionId = UUID.randomUUID();
+        jdbc.update(INSERT_EXECUTION, executionId, id, UUID.randomUUID(), "SUCCEEDED", "{\"restarted\":true}", null,
+                "SUCCEEDED");
+        jdbc.update(INSERT_VERIFICATION, UUID.randomUUID(), executionId, incidentId, "PENDING");
+
+        mockMvc.perform(get("/api/v1/remediations/{id}/execution", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.result.restarted").value(true))
+                .andExpect(jsonPath("$.verification.length()").value(3))
+                .andExpect(jsonPath("$.verification.status").value("PENDING"))
+                .andExpect(jsonPath("$.verification.checkedAt").value(nullValue()))
+                .andExpect(jsonPath("$.verification.details").isEmpty());
+
+        jdbc.update("""
+                UPDATE remediation_verifications SET status = 'RECOVERED', checked_at = now(), updated_at = now(),
+                       details = '{"resolvedAt":"2026-12-15T10:02:00+00:00","secondsAfterExecution":95.0}'
+                WHERE execution_id = ?""", executionId);
+
+        mockMvc.perform(get("/api/v1/remediations/{id}/execution", id))
+                .andExpect(jsonPath("$.verification.status").value("RECOVERED"))
+                .andExpect(jsonPath("$.verification.checkedAt").isNotEmpty())
+                .andExpect(jsonPath("$.verification.details.resolvedAt").value("2026-12-15T10:02:00+00:00"))
+                .andExpect(jsonPath("$.verification.details.secondsAfterExecution").value(95.0));
+    }
+
+    @Test
+    void schemaAllowsOneVerificationPerExecutionAndOnlyConsistentRows() throws Exception {
+        UUID id = proposal("RESTART_SERVICE", "{\"targetService\":\"checkout\"}", "MEDIUM", "24 hours");
+        UUID executionId = UUID.randomUUID();
+        jdbc.update(INSERT_EXECUTION, executionId, id, UUID.randomUUID(), "SUCCEEDED", "{}", null, "SUCCEEDED");
+        jdbc.update(INSERT_VERIFICATION, UUID.randomUUID(), executionId, incidentId, "NOT_APPLICABLE");
+
+        assertThatThrownBy(() -> jdbc.update(INSERT_VERIFICATION, UUID.randomUUID(), executionId, incidentId,
+                "PENDING"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("remediation_verifications_execution_key");
+        assertThatThrownBy(() -> jdbc.update(INSERT_VERIFICATION, UUID.randomUUID(), UUID.randomUUID(), incidentId,
+                "PENDING"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("remediation_verifications_execution_fk");
+        for (String change : List.of("status = 'DONE'", "status = 'RECOVERED'", "checked_at = now()")) {
+            assertThatThrownBy(() -> jdbc.update(
+                    "UPDATE remediation_verifications SET " + change + " WHERE execution_id = ?", executionId))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+        }
     }
 
     @Test

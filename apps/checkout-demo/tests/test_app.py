@@ -47,7 +47,7 @@ def sample(client: TestClient, name: str, labels: dict[str, str] | None = None) 
 
 def test_defaults_are_a_healthy_service(client: TestClient) -> None:
     assert client.get("/chaos").json() == {"error_rate": 0.0, "latency_ms": 0, "unhealthy": False}
-    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/healthz").json()["status"] == "ok"
 
     response = client.post("/checkout")
 
@@ -100,7 +100,7 @@ def test_unhealthy_makes_healthz_503_but_keeps_serving(client: TestClient) -> No
     assert client.post("/chaos/unhealthy", json={"enabled": True}).json()["unhealthy"] is True
 
     assert client.get("/healthz").status_code == 503
-    assert client.get("/healthz").json() == {"status": "unhealthy", "reason": "chaos"}
+    assert client.get("/healthz").json().items() >= {"status": "unhealthy", "reason": "chaos"}.items()
     assert client.post("/checkout").status_code == 200   # only the health check is affected
     assert client.get("/metrics").status_code == 200
     assert sample(client, "checkout_chaos_unhealthy") == 1

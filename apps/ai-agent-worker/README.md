@@ -1,15 +1,17 @@
 # ai-agent-worker
 
-Python worker with two Redis Streams consumers in one process (one thread each):
+Python worker with two Redis Streams consumers and a recovery verifier in one process (one thread each):
 
 - `incident.created` (consumer group `incident-investigators`): produces an investigation and stores it in
   PostgreSQL (`investigations`, created by core-api's Flyway migration V3). core-api serves it at
   `GET /api/v1/incidents/{id}/investigation`.
 - `remediation.approved` (consumer group `remediation-executors`): runs APPROVED remediation proposals
-  with the **simulated** executor and stores the outcome in `remediation_executions` (Flyway V6). See
-  [Remediation execution](#remediation-execution-simulated).
+  (simulated by default, opt-in real restart of allowlisted services) and stores the outcome in
+  `remediation_executions` (Flyway V6). See [Remediation execution](#remediation-execution).
+- Recovery verifier (PostgreSQL only, every 15 s): decides whether the alert resolved after a restart
+  (`remediation_verifications`, Flyway V10).
 
-If either loop ends (a shutdown signal, or a dependency that stays down), the other one stops too, and the
+If any loop ends (a shutdown signal, or a dependency that stays down), the others stop too, and the
 container restarts the whole worker.
 
 Two processors, selected with `PROCESSOR_MODE`:
@@ -40,7 +42,7 @@ incident.created event
 
 **Sanitizer** (`agent_worker/sanitizer.py`). Only these fields are sent: `source`, `serviceName`,
 `severity`, `title`, and from `rawPayload` an `alertname`, an error type (`errorType`, `exceptionType`, …,
-also under `labels` / `error`), and a log excerpt (`logExcerpt`, `log`, `logs`, `stackTrace`, `message`;
+also under `labels` / `error`), the annotations `description` (as `alertDescription`) and `runbook`, and a log excerpt (`logExcerpt`, `log`, `logs`, `stackTrace`, `message`;
 see limits below). IDs, timestamps and every other `rawPayload` key stay in the worker.
 
 Pipeline per string: *extract → redact → neutralize → clean → truncate*.
@@ -65,15 +67,16 @@ Pipeline per string: *extract → redact → neutralize → clean → truncate*.
 | `MAX_SHORT_TEXT` | 120 | `source`, `serviceName` |
 | `MAX_TITLE` | 300 | `title` |
 | `MAX_LABEL` | 200 | `alertname`, error type |
+| `MAX_ANNOTATION` | 500 | `alertDescription`, `runbook` |
 | `LOG_HEAD_LINES` / `LOG_TAIL_LINES` | 20 / 20 | non-empty log lines kept from start / end |
 | `MAX_LOG_LINE_CHARS` | 300 | each log line (raw lines pre-cut at 1200 on a whitespace boundary) |
 | `MAX_LOG_CHARS` | 3000 | log excerpt |
-| `MAX_CONTEXT_CHARS` | 4000 | whole context as compact JSON; the log excerpt is shrunk, then dropped |
+| `MAX_CONTEXT_CHARS` | 4000 | whole context as compact JSON; the log excerpt is shrunk, then dropped; then the annotations |
 
 Head and tail lines are selected before redaction (fast on large logs) and redacted as separate blocks,
 so a secret split by the omission marker cannot leak.
 
-**Prompt** (`PROMPT_VERSION = "v2"`). The system prompt is a static constant with no incident data,
+**Prompt** (`PROMPT_VERSION = "v4"`). The system prompt is a static constant with no incident data,
 settings or keys; it declares the data untrusted and tells the model never to repeat its instructions.
 The user message puts the context in one `<incident_data>` … `</incident_data>` block, JSON-encoded
 with `<`, `>`, `&` escaped, so the data cannot close the block.
@@ -129,7 +132,7 @@ first line only) and changes nothing else.
 
 **Remediation proposals** (`agent_worker/remediation.py`). The answer may contain an optional
 `proposedActions` array (prompt `v3`): at most 3 items `{actionType, parameters, rationale}`. core-api lets
-a person approve or reject each proposal; only an approved proposal reaches the simulated executor.
+a person approve or reject each proposal; only an approved proposal reaches the executor.
 
 - The catalog (allowlist) is `CATALOG`: `RESTART_SERVICE` (MEDIUM), `SCALE_UP` (MEDIUM, `replicas`
   1..10), `ROLLBACK_DEPLOYMENT` (HIGH), `CLEAR_CACHE` (LOW), `NOTIFY_ONCALL` (LOW). Every action needs
@@ -158,7 +161,7 @@ does (`infra/litellm/config.yaml` routes `gemini/*` and `deepseek/*` with `os.en
 gateway (`turn_off_message_logging`). The gateway's own retries are off (`num_retries: 0`): the
 worker's pending-entry mechanism is the only retry loop.
 
-## Remediation execution (simulated)
+## Remediation execution
 
 `agent_worker/remediation_executor.py` consumes `remediation.approved`, which core-api writes to its
 outbox in the approval's transaction. It uses consumer group `remediation-executors` and dead-letter stream
@@ -168,7 +171,8 @@ readiness gate, Redis/PostgreSQL backoff, `XAUTOCLAIM` of stale entries).
 Per entry:
 
 1. An invalid envelope or payload is dead-lettered and acknowledged; the database is not touched.
-2. A Redis lock per proposal (`SET NX PX`, `LOCK_TTL_MS`) keeps two deliveries of one proposal apart.
+2. A Redis lock per proposal (`SET NX PX`) keeps two deliveries of one proposal apart. TTL: `LOCK_TTL_MS`; in
+   hybrid mode at least `REMEDIATION_RESTART_TIMEOUT_S` + 30 s.
 3. One transaction holds the proposal's row lock (`execution_store.PostgresExecutionRepository.claim`):
    - an execution that is already `SUCCEEDED`/`FAILED`: acknowledged (duplicate);
    - an execution still `RUNNING` (a worker died after its claim): set to `FAILED` with
@@ -176,11 +180,13 @@ Per entry:
    - proposal missing, not `APPROVED`, parameters failing the catalog, risk not matching the catalog, or
      the event not matching the stored proposal: audit `EXECUTION_REFUSED`, then dead-letter
      (`failureType = execution-refused`, plus `proposalId`). Nothing is executed;
+   - a real restart while the service is in its cooldown: `FAILED` "restart cooldown active", audit
+     `EXECUTION_FAILED`, acknowledged. Nothing is executed;
    - otherwise the claim: a `RUNNING` row (`UNIQUE(proposal_id)`, `UNIQUE(event_id)`) plus audit
      `EXECUTION_STARTED`, committed **before** the executor runs.
 4. The executor runs. Any exception it raises is a `FAILED` execution, never a retry.
 5. `SUCCEEDED` (`result`) or `FAILED` (`error`) plus audit `EXECUTION_SUCCEEDED`/`EXECUTION_FAILED`, in
-   one transaction; then `XACK`.
+   one transaction; then `XACK`. A successful `RESTART_SERVICE` also gets its `remediation_verifications` row here.
 
 Audit rows use actor `remediation-executor`, entity `REMEDIATION_PROPOSAL` and the proposal id, so the
 incident's audit log reads as one timeline. A Redis or PostgreSQL outage before the claim leaves the entry
@@ -200,10 +206,33 @@ deterministic result per action:
 | `NOTIFY_ONCALL` | `{"notified": "oncall"}` |
 
 It fails on purpose for the actions in `SIMULATED_EXECUTOR_FAIL_ACTIONS`. `REMEDIATION_EXECUTOR` accepts
-only `simulated`; any other value stops the worker at startup (exit 2, `agent-worker: invalid
-configuration: REMEDIATION_EXECUTOR must be one of ('simulated',) ...`). No module of the package imports
-`subprocess`, a Docker or Kubernetes client, or calls `os.system`, and the execution modules import no
-network client; `tests/test_remediation_executor.py` checks this statically.
+`simulated` and `hybrid`; any other value stops the worker at startup (exit 2, `agent-worker: invalid
+configuration: REMEDIATION_EXECUTOR must be one of ('simulated', 'hybrid') ...`). No module of the package imports
+`subprocess`, a Docker or Kubernetes client, or calls `os.system`, and only `http_restart.py` and
+`ai_processor.py` use `httpx`; `tests/test_remediation_executor.py` checks this statically.
+
+### Real restart (hybrid)
+
+`HybridExecutor` routes `RESTART_SERVICE` of a service in `REMEDIATION_RESTART_TARGETS` to `HttpRestartExecutor`
+(`agent_worker/http_restart.py`, `http-restart-v1`) and everything else to the simulated executor:
+
+1. `GET /admin/info` (old `bootId`), `POST /admin/restart` (202), both with the bearer token from
+   `REMEDIATION_RESTART_TOKEN_FILE`; then `GET /healthz` every 0.5 s until a **new** `bootId` answers 200.
+2. Result: `{"restarted": true, "targetService", "previousBootId", "newBootId", "downtimeMs"}`.
+3. Any failure is `FAILED`, never retried: `restart not requested: ...` (unreachable, no token file), `restart not
+   performed: ...` (401, 409, other status) or `restart requested, not confirmed: ...` (no answer, timeout). Only the
+   last kind, plus successful, running and interrupted restarts, counts for the cooldown.
+
+The token is never in a result, error, audit row or log. The reasons behind this design (no Docker socket) are in
+`docs/architecture.md`, "Real restart without the Docker socket".
+
+### Recovery verification
+
+`agent_worker/recovery_verifier.py` closes `PENDING` rows of `remediation_verifications`. `RECOVERED` (audit
+`REMEDIATION_VERIFIED`): the incident's `alert_receipts` row is RESOLVED with `resolved_at` not later than the
+deadline. `NOT_RECOVERED` (audit `REMEDIATION_NOT_RECOVERED`): the deadline passed without that. Audit actor:
+`remediation-verifier`. Incidents without an alert are `NOT_APPLICABLE` from the start. The state is in PostgreSQL
+only, so restarts and several workers are safe. A PostgreSQL outage only postpones the check.
 
 ### Queue approved proposals that have no event
 
@@ -269,7 +298,7 @@ incident.created stream
 - **Readiness**: before polling (and after every outage) each consumer checks Redis (ping + its consumer
   group) and PostgreSQL (connection + tables: `investigations` (V3), `remediation_proposals` and
   `audit_logs` (V5) for the incident consumer; `remediation_proposals`, `audit_logs` and
-  `remediation_executions` (V6) for the executor). Until core-api has applied the migrations, the worker waits. (In Compose it also starts only after core-api is healthy.)
+  `remediation_executions` (V6), `alert_receipts` (V9) and `remediation_verifications` (V10) for the executor). Until core-api has applied the migrations, the worker waits. (In Compose it also starts only after core-api is healthy.)
 - **Connection loss (Redis or PostgreSQL)**: the redis-py built-in retry is turned off (it silently
   retries 10 times in redis-py 8, which hid outages from the logs), and the PostgreSQL pool times out
   after `POSTGRES_CONNECT_TIMEOUT_S`. The worker loop owns reconnects with exponential backoff (1 s,
@@ -287,7 +316,7 @@ python -m agent_worker.health   # prints "ready" and exits 0, or lists the probl
 ```
 
 Used as the Compose healthcheck of the `ai-agent-worker` service. It checks both consumer groups and the
-tables of V3, V5 and V6. Redis and PostgreSQL are both mandatory: the worker is unhealthy when either is down (unlike core-api readiness, which ignores
+tables of V3, V5, V6, V9 and V10. Redis and PostgreSQL are both mandatory: the worker is unhealthy when either is down (unlike core-api readiness, which ignores
 Redis). The probe's Redis client has redis-py retries turned off, so an unreachable dependency fails
 within a few seconds, inside the healthcheck timeout (10 s).
 
@@ -326,7 +355,12 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` | empty (cache-hit input tokens; empty = priced as normal input) |
 | `AI_PRICE_OUTPUT_PER_MTOK_USD` | empty (USD per million output tokens; empty = no cost estimate) |
 | `REMEDIATION_PROPOSAL_TTL_HOURS` | `24` (1..720; a remediation proposal can be approved this long after it is stored) |
-| `REMEDIATION_EXECUTOR` | `simulated` (the only valid value; anything else stops the worker at startup) |
+| `REMEDIATION_EXECUTOR` | `simulated` (or `hybrid`; anything else stops the worker at startup) |
+| `REMEDIATION_RESTART_TARGETS` | empty (allowlist for `hybrid`, e.g. `checkout-demo=http://checkout-demo:8090`; comma-separated; malformed entries stop startup in both modes) |
+| `REMEDIATION_RESTART_TOKEN_FILE` | `/run/secrets/checkout-demo-restart-token` (read per restart) |
+| `REMEDIATION_RESTART_TIMEOUT_S` | `60` (1..600; until the new process must be healthy) |
+| `REMEDIATION_RESTART_COOLDOWN_S` | `300` (1..86400; between two real restarts of one service) |
+| `REMEDIATION_VERIFY_TIMEOUT_S` | `300` (1..86400; until the alert must resolve after a successful restart) |
 | `SIMULATED_EXECUTOR_FAIL_ACTIONS` | empty (comma-separated actionTypes from the catalog that the simulated executor fails, e.g. `SCALE_UP,CLEAR_CACHE`; unknown actions stop startup) |
 | `REMEDIATION_STREAM_KEY` / `REMEDIATION_CONSUMER_GROUP` / `REMEDIATION_DEAD_LETTER_STREAM` | `remediation.approved` / `remediation-executors` / `remediation.approved.dead-letter` |
 
@@ -422,7 +456,8 @@ settings validation.
 (invalid JSON, empty, schema violation, prompt leak, fenced answer containing a secret). Each fixture
 states the expected outcome, what the request must and must not contain, and the stored result. Fake
 secrets are written as `{{FAKE_*}}` placeholders and expanded at test time, so the fixture files hold
-none. `tests/conftest.py` blocks all real HTTP transports, so the suite can never call Gemini.
+none. `tests/conftest.py` blocks all real HTTP except to a test's own fake server on 127.0.0.1, so the suite can never call
+Gemini.
 
 `tests/test_remediation.py` covers the catalog, parameter validation, `proposedActions` handling (dropped
 items, clean logs, redaction, leaks, placeholder and fallback), the TTL setting, and compares the catalog
@@ -433,8 +468,10 @@ retry, rollback when a proposal is refused, append-only `audit_logs`, readiness 
 `tests/test_remediation_executor.py` covers the simulated executor, its settings (an unknown
 `REMEDIATION_EXECUTOR` stops startup), the payload against core-api's Java record, the refusal rules, the
 consumer with an in-memory repository (invalid events, refusals, Redis/PostgreSQL outages leave the event
-pending and the executor uncalled), the two-consumer run loop, and the static check that no module imports
-`subprocess`/Docker/Kubernetes. `tests/test_remediation_execution_persistence.py` runs the consumer
+pending and the executor uncalled), the multi-thread run loop, and the static check that no module imports
+`subprocess`/Docker/Kubernetes and only two use `httpx`. `tests/test_http_restart.py` covers the real restart against a
+scripted transport and a fake server on 127.0.0.1, the routing, the allowlist and the token's secrecy;
+`tests/test_remediation_verification_persistence.py` the cooldown and the recovery verification on PostgreSQL. `tests/test_remediation_execution_persistence.py` runs the consumer
 against a Testcontainers PostgreSQL with V1..V6: `SUCCEEDED`/`FAILED` with their audit rows, duplicate
 events executed once, a stale `RUNNING` row closed as interrupted without re-running, refused proposals
 dead-lettered, the claim committed before the executor runs. `tests/test_enqueue_approved.py` checks that

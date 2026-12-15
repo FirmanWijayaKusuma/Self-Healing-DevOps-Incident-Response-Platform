@@ -157,7 +157,7 @@ class RemediationControllerTest {
         UUID executionId = UUID.randomUUID();
         when(service.execution(ID)).thenReturn(new RemediationExecution(executionId, ID, UUID.randomUUID(),
                 "FAILED", "simulated-v1", null, "simulated failure for SCALE_UP", started, started.plusSeconds(1),
-                started, started.plusSeconds(1)));
+                started, started.plusSeconds(1), null));
 
         mockMvc.perform(get("/api/v1/remediations/{id}/execution", ID))
                 .andExpect(status().isOk())

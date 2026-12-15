@@ -17,8 +17,8 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V9 in src/main/resources/db/migration)
-apps/ai-agent-worker/     Python Redis Streams consumers: investigations and simulated remediation execution (see its README)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V10 in src/main/resources/db/migration)
+apps/ai-agent-worker/     Python Redis Streams consumers: investigations, remediation execution and recovery verification (see its README)
 apps/dashboard/           Web dashboard: React + Vite + TypeScript, served by nginx (see "Dashboard")
 apps/checkout-demo/       Fake checkout service with metrics and chaos switches: the demo alert source (see its README)
 infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker under profile "worker";
@@ -26,7 +26,7 @@ infra/docker-compose.yml  Local PostgreSQL and Redis; core-api + ai-agent-worker
                           core-api + checkout-demo + Prometheus + Alertmanager under profile "demo"
 infra/prometheus/         Prometheus config, alert rules (rules/) and their promtool unit tests (tests/)
 infra/alertmanager/       Alertmanager config: one webhook receiver, core-api
-infra/secrets/            Local secret files, git-ignored except its README (the Alertmanager INGEST token)
+infra/secrets/            Local secret files, git-ignored except its README (the Alertmanager INGEST token, the checkout-demo restart token)
 infra/litellm/config.yaml LiteLLM gateway config (routes gemini/*; secrets come from the environment)
 infra/.env.example        Environment variables shared by Compose and core-api (placeholders only, no secrets)
 .github/workflows/ci.yml  CI: Compose validation, Java and Python tests, dashboard and Prometheus/Alertmanager checks (see "CI")
@@ -49,7 +49,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V9, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V10, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -155,7 +155,8 @@ The examples below assume `TOKEN` (curl) or `$headers` (PowerShell) is set this 
   - the audit-log timeline.
 - **Approve / reject**: only shown for APPROVER and ADMIN tokens. Each decision has a confirmation step.
   A reason is required to reject and to approve a HIGH-risk action. After an approval the page follows the
-  simulated execution until it succeeds or fails (at most 60 s).
+  execution until it succeeds or fails (at most 90 s). A successful restart also shows its recovery badge
+  (PENDING, RECOVERED or NOT_RECOVERED), polled every 5 s until it is final.
 - **AI cost**: the `/api/v1/ai-usage/summary` figures for the last 24 hours, 7 days or 31 days.
 
 Run it with Docker (profile `ui` starts PostgreSQL, Redis, core-api and the dashboard; add `--profile worker`
@@ -213,8 +214,11 @@ A real alert source for the platform (Task 008). `checkout-demo` is a fake check
 chaos switches. Prometheus scrapes it every 5 s and evaluates three rules every 15 s. Alertmanager sends the alerts
 to core-api's webhook with an INGEST token. core-api turns each **alert episode** (fingerprint + `startsAt`) into
 one incident, through the same path as `POST /api/v1/incidents`. From there the usual flow runs: AI investigation,
-proposals, approval in the dashboard and the **simulated** execution. Nothing touches checkout-demo itself; real
-execution is a later task.
+proposals and approval in the dashboard. By default the execution is **simulated** and touches nothing. With
+`REMEDIATION_EXECUTOR=hybrid` an approved `RESTART_SERVICE` really restarts checkout-demo, and the platform checks
+whether the alert resolved afterwards (Task 009):
+
+`chaos → alert → incident → approve RESTART_SERVICE → container restart → alert resolved → RECOVERED`
 
 ```text
 checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --webhook + INGEST token-->
@@ -239,6 +243,32 @@ checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --we
    ```
 
    The user `alertmanager` keeps its role. If it does not exist yet, add `--role INGEST`.
+
+   **For the real restart, also create the restart token**: a random value shared by the worker and checkout-demo
+   (it is not an API token). Nothing is printed:
+
+   ```powershell
+   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+   Set-Content -NoNewline -Path infra/secrets/checkout-demo-restart-token -Value ([Convert]::ToBase64String($b))
+   Remove-Variable b
+   ```
+
+   and enable hybrid mode in `infra/.env` (git-ignored):
+
+   ```sh
+   REMEDIATION_EXECUTOR=hybrid
+   REMEDIATION_RESTART_TARGETS=checkout-demo=http://checkout-demo:8090
+   ```
+
+   Create this file **before `up`** too, also when you only start the `worker` profile. If it is missing, Docker
+   creates an empty *directory* with its name. Everything then still runs, but the admin endpoints answer 503 and a
+   real restart fails with "restart token file is missing, empty or unusable". To repair it, stop the two services,
+   remove the empty directory, create the file, and recreate the containers:
+
+   ```powershell
+   docker compose -f infra/docker-compose.yml --profile worker --profile demo rm -sf checkout-demo ai-agent-worker
+   Remove-Item infra/secrets/checkout-demo-restart-token   # only the empty directory
+   ```
 
 2. **Start the stack.** `demo` brings core-api, checkout-demo, Prometheus and Alertmanager; `worker` the AI
    investigation and execution; `ui` the dashboard. Add `--profile ai` for DeepSeek or Gemini through LiteLLM:
@@ -275,13 +305,26 @@ checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --we
    not the INGEST one).
    - The incident has source `alertmanager`, service `checkout-demo`, severity CRITICAL and the alert's summary as
      title. Its detail page shows the line "Alert CheckoutDemoHighErrorRate: FIRING".
-   - The worker investigates it and proposes actions; approving one runs the simulated executor.
+   - The worker investigates it and proposes actions. The AI also gets the alert's `description` and `runbook`
+     annotations (sanitized); the runbook names the restart as the known remediation.
    - Alertmanager repeats the notification every `group_interval` (30 s) while the alert fires. core-api only
      updates `last_seen_at` and creates **no** second incident.
 
-6. **Recover.** Reset the switches with `POST http://127.0.0.1:8090/chaos/reset`, or restart the container: the
-   chaos state lives only in memory.
-   - About one to two minutes later the alert resolves.
+6. **Approve `RESTART_SERVICE`** (APPROVER or ADMIN token; needs `PROCESSOR_MODE=ai`, the placeholder proposes
+   nothing). In hybrid mode:
+   - The worker calls `POST /admin/restart` of checkout-demo. The process answers 202 and exits with code 75, and
+     Docker's restart policy starts the container again. The chaos state lives only in memory, so it is gone.
+   - The execution becomes SUCCEEDED (`http-restart-v1`) once a **new** `bootId` answers healthy, with
+     `previousBootId`, `newBootId` and `downtimeMs`. `curl 127.0.0.1:8090/healthz` shows the new `bootId`.
+   - The recovery badge is **PENDING**. About one to two minutes later the alert resolves and the badge turns
+     **RECOVERED** (audit `REMEDIATION_VERIFIED`). If the alert does not resolve within
+     `REMEDIATION_VERIFY_TIMEOUT_S` (300 s), it is **NOT_RECOVERED** (audit `REMEDIATION_NOT_RECOVERED`): escalate.
+   - A second restart within `REMEDIATION_RESTART_COOLDOWN_S` (300 s) is refused: FAILED "restart cooldown active".
+   - In simulated mode nothing restarts, so the alert keeps firing and the badge ends as NOT_RECOVERED, unless you
+     reset the switches yourself.
+
+7. **What happens when the alert resolves**, after the restart or after
+   `POST http://127.0.0.1:8090/chaos/reset`:
    - core-api marks the episode RESOLVED, with `resolvedAt` = the alert's `endsAt`, and writes one `ALERT_RESOLVED`
      audit row with the token's user as actor.
    - The detail page then shows "RESOLVED" and the audit timeline shows the row.
@@ -384,12 +427,13 @@ curl -H "Authorization: Bearer $TOKEN" 'localhost:8080/api/v1/ai-usage/summary?f
 The summary returns total requests, requests per outcome, token sums, average and p95 latency, the total
 estimated cost (and how many requests it covers), and the same figures per provider/model.
 
-### Remediation proposals (human approval, simulated execution)
+### Remediation proposals (human approval)
 
 With the AI processor, the model may add up to 3 `proposedActions` to its answer. Only actions from the
 catalog (allowlist) are kept. A person approves or rejects each proposal; an approved proposal is then run
-by the worker's **simulated** executor (see [Remediation execution](#remediation-execution-simulated)).
-Nothing in this repository touches real infrastructure.
+by the worker's executor (see [Remediation execution](#remediation-execution)).
+The executor is **simulated** by default. The only real action in this repository is the opt-in restart of
+allowlisted services through their own admin endpoint.
 
 | Action | Risk | Parameters (all required, nothing else allowed) |
 |--------|------|------------------------------------------------|
@@ -426,9 +470,10 @@ is derived from the API token; remove it from the request body`. The body (`{"re
 written in one transaction; `audit_logs` is append-only (a trigger refuses UPDATE and DELETE).
 
 The approval rule is still role-based only: any APPROVER may approve any risk level. Per-risk policies
-(for example, a second approver for HIGH) must come before a real executor exists.
+(for example, a second approver for HIGH) must come before any HIGH-risk action is
+executed for real; the real restart (`RESTART_SERVICE`) is MEDIUM.
 
-### Remediation execution (simulated)
+### Remediation execution
 
 Approving a proposal also writes a `remediation.approved` event to the outbox, in the same transaction as
 the status change and its audit row. The outbox publisher sends it to its own Redis stream,
@@ -453,17 +498,36 @@ Redis/PostgreSQL outages leave the event pending without calling the executor. A
 
 | Setting | Default | Notes |
 |---------|---------|-------|
-| `REMEDIATION_EXECUTOR` | `simulated` | The only valid value; anything else stops the worker at startup with a clear message (exit 2) |
+| `REMEDIATION_EXECUTOR` | `simulated` | `simulated` or `hybrid`; anything else stops the worker at startup with a clear message (exit 2) |
+| `REMEDIATION_RESTART_TARGETS` | empty | Allowlist for `hybrid`: `serviceName=http://<compose service>:<port>`, comma-separated. Only plain http(s) URLs of a Compose service name; IP addresses, `localhost`, names with a dot, paths and credentials stop the startup |
+| `REMEDIATION_RESTART_TIMEOUT_S` | `60` | Until the new process must be healthy (1..600) |
+| `REMEDIATION_RESTART_COOLDOWN_S` | `300` | Minimum time between two real restarts of one service (1..86400) |
+| `REMEDIATION_VERIFY_TIMEOUT_S` | `300` | Until the incident's alert must resolve after a successful restart (1..86400) |
 | `SIMULATED_EXECUTOR_FAIL_ACTIONS` | empty | Comma-separated actionTypes that fail on purpose (demo of `FAILED`), e.g. `SCALE_UP,CLEAR_CACHE` |
 
 The simulated executor (`simulated-v1`) returns a deterministic result per action, e.g.
 `ROLLBACK_DEPLOYMENT` → `{"simulated": true, "actionType": "ROLLBACK_DEPLOYMENT", "targetService":
-"checkout", "rolledBackTo": "previous"}`. A test checks that the worker package imports no `subprocess`,
-Docker or Kubernetes client, and that the execution path has no network client.
+"checkout", "rolledBackTo": "previous"}`.
+
+**Hybrid mode.** `RESTART_SERVICE` of an allowlisted service runs `HttpRestartExecutor` (`http-restart-v1`); every
+other action and service stays simulated. It reads the old `bootId` (`GET /admin/info`), requests the restart
+(`POST /admin/restart`, bearer token from a file) and polls `/healthz` until a new `bootId` is healthy. Result:
+`{"restarted": true, "targetService", "previousBootId", "newBootId", "downtimeMs"}` (downtime as the worker saw it).
+Any refusal (401, 409), timeout or connection error is a FAILED execution. There is **no automatic retry**. The
+cooldown is read from `remediation_executions`, so it survives worker restarts and holds between several workers.
+
+There is no access to the Docker socket, no `subprocess` and no Docker or Kubernetes client anywhere; a static test
+enforces it and allows `httpx` only in the restart executor and the LiteLLM client. Why, and what a production setup
+would use instead: [docs/architecture.md](docs/architecture.md), "Real restart without the Docker socket".
+
+**Recovery verification.** Every successful `RESTART_SERVICE` (real or simulated) gets a row in
+`remediation_verifications` (V10): `PENDING` when the incident came from an alert, else `NOT_APPLICABLE`. The worker
+checks every 15 s whether the alert resolved before the deadline: `RECOVERED` or `NOT_RECOVERED`. The execution
+endpoint returns it as `verification`.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/remediations/<proposal-id>/execution  # 404 until the worker stored one
-curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/audit-log     # ... APPROVED, EXECUTION_STARTED, EXECUTION_SUCCEEDED
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/incidents/<incident-id>/audit-log     # ... APPROVED, EXECUTION_STARTED, EXECUTION_SUCCEEDED, REMEDIATION_VERIFIED
 ```
 
 The same flow in Windows PowerShell 5.1. There, `Invoke-RestMethod` returns a JSON **array** as one object,
@@ -498,7 +562,7 @@ python -m agent_worker.enqueue_approved --apply    # one outbox event + one audi
 | core-api `/actuator/health` (diagnostic; components only for ADMIN tokens) | all components | 503, `redis: DOWN` | 503 |
 | core-api `/actuator/health/liveness` | process state | 200 | 200 |
 | core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
-| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions` (V3, V5, V6) | unhealthy | unhealthy |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions`, `alert_receipts`, `remediation_verifications` (V3, V5, V6, V9, V10) | unhealthy | unhealthy |
 
 core-api does not need Redis to serve requests: the outbox keeps every event and retries until Redis is
 back. The worker cannot do anything without either dependency, so both are mandatory for it.
@@ -523,8 +587,8 @@ Every endpoint except the health ones needs `Authorization: Bearer <token>`: 401
 | GET    | `/api/v1/incidents/{id}/remediations` | VIEWER, APPROVER, ADMIN | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
 | POST   | `/api/v1/remediations/{id}/approve` | APPROVER, ADMIN | Optional body `{"reason"}`; actor = the token's user. 200; 400 missing `reason` for HIGH risk, or `actor` in the body; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
 | POST   | `/api/v1/remediations/{id}/reject` | APPROVER, ADMIN | Body `{"reason"}` (required); actor = the token's user. 200; 400; 404; 409 already decided / expired |
-| GET    | `/api/v1/remediations/{id}/execution` | VIEWER, APPROVER, ADMIN | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
-| GET    | `/api/v1/incidents/{id}/audit-log` | VIEWER, APPROVER, ADMIN | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`, `ALERT_RESOLVED`) in insertion order; 404 `Incident not found` |
+| GET    | `/api/v1/remediations/{id}/execution` | VIEWER, APPROVER, ADMIN | Read-only execution of the proposal (`RUNNING`/`SUCCEEDED`/`FAILED`, `executor`, `result`, `error`, times) and `verification` (null, or `{"status": "PENDING"\|"RECOVERED"\|"NOT_RECOVERED"\|"NOT_APPLICABLE", "checkedAt", "details"}`); 404 `Remediation execution not found` (none yet); 404 `Remediation proposal not found` |
+| GET    | `/api/v1/incidents/{id}/audit-log` | VIEWER, APPROVER, ADMIN | Append-only history (`PROPOSED`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTION_STARTED`, `EXECUTION_SUCCEEDED`, `EXECUTION_FAILED`, `EXECUTION_REFUSED`, `EXECUTION_ENQUEUED`, `REMEDIATION_VERIFIED`, `REMEDIATION_NOT_RECOVERED`, `ALERT_RESOLVED`) in insertion order; 404 `Incident not found` |
 
 ```sh
 curl -X POST localhost:8080/api/v1/incidents -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
@@ -590,9 +654,10 @@ docker compose -f infra/docker-compose.yml exec redis redis-cli XRANGE incident.
 
 ## Python worker (consumer)
 
-`apps/ai-agent-worker` runs two consumers in one process (one thread each). The second one,
+`apps/ai-agent-worker` runs two consumers and the recovery verifier in one process (one thread each). The second
+consumer,
 `remediation.approved` / **`remediation-executors`**, is described in
-[Remediation execution](#remediation-execution-simulated). The first consumes `incident.created` with
+[Remediation execution](#remediation-execution). The first consumes `incident.created` with
 consumer group **`incident-investigators`**:
 
 - validates the envelope and payload; invalid or unsupported events go to the
@@ -699,15 +764,15 @@ docker compose -f infra/docker-compose.yml --profile ui build dashboard
 
 What the suites cover:
 
-- **Java (253 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
+- **Java (255 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
   authenticator), plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
   `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
   the usage summary), `RemediationIntegrationTest` (12 tests: V5 schema, approve/reject with audit rows,
   reason rules, expiry, a real concurrent double approval with one 200 and one 409, append-only
-  audit_logs, exactly one outbox event per approval), `RemediationExecutionIntegrationTest` (6 tests:
+  audit_logs, exactly one outbox event per approval), `RemediationExecutionIntegrationTest` (8 tests:
   approve writes one `remediation.approved` outbox event, reject/expiry write none, publishing to its own
-  stream leaves `incident.created` alone, V6 schema, the execution endpoint), `HealthIntegrationTest`, and
+  stream leaves `incident.created` alone, V6 and V10 schema, the execution endpoint with and without `verification`), `HealthIntegrationTest`, and
   `HealthWithoutRedisIntegrationTest` (only PostgreSQL runs; readiness stays UP),
   `AlertmanagerWebhookIntegrationTest` (12 tests: a body captured from Alertmanager v0.35.1, an incident through the normal incident path with one
   `incident.created` outbox event, a repeated notification deduplicated, a new `startsAt` as a new episode,
@@ -724,7 +789,7 @@ What the suites cover:
   and `ApiTokenLogSafetyIntegrationTest` (no token in the logs at TRACE, for accepted and refused requests
   and the CLI). They use the `test` profile, which turns off the scheduled outbox publisher; tests call
   `OutboxPublisher` directly. The auto-configured MockMvc sends an ADMIN token by default (`TestApiTokens`).
-- **Python (560 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (689 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
   (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
@@ -736,10 +801,15 @@ What the suites cover:
   handling and its logs, and compares the catalog with `RemediationAction.java` and the V5 constraints;
   `tests/test_remediation_persistence.py` (10 tests) stores proposals and audit rows in a Testcontainers
   PostgreSQL with V1..V5 (atomic with the investigation, no duplicates on retry, append-only audit_logs);
-  `tests/test_remediation_executor.py` (43 tests) covers the simulated executor, its settings (an unknown
+  `tests/test_http_restart.py` (88 tests) covers the real restart against a scripted transport and a fake server on
+  127.0.0.1 (bootId change, 401/409, timeout, no retry), the hybrid routing, the allowlist and settings, and that
+  the token never reaches a result, error, audit row or log;
+  `tests/test_remediation_verification_persistence.py` (26 tests) covers the cooldown read from PostgreSQL and the
+  recovery verification (RECOVERED, NOT_RECOVERED, NOT_APPLICABLE, two concurrent workers);
+  `tests/test_remediation_executor.py` (44 tests) covers the simulated executor, its settings (an unknown
   `REMEDIATION_EXECUTOR` stops startup), the event contract against the Java record, refusal rules, outages
-  (event pending, executor not called), the two-consumer run loop, and the static "no subprocess/Docker/
-  Kubernetes" check; `tests/test_remediation_execution_persistence.py` (14 tests) executes against a
+  (event pending, executor not called), the multi-thread run loop, and the static "no subprocess/Docker/
+  Kubernetes, httpx only in two modules" check; `tests/test_remediation_execution_persistence.py` (14 tests) executes against a
   Testcontainers PostgreSQL with V1..V6 (SUCCEEDED/FAILED with audit rows, duplicates run once, a stale
   RUNNING row becomes FAILED "interrupted" without re-running, refused proposals are dead-lettered);
   `tests/test_enqueue_approved.py` (5 tests) checks that the dry-run writes nothing, that `--apply` is
@@ -749,20 +819,21 @@ What the suites cover:
   cooldown, fallback, and that the provider key reaches only the gateway);
   `tests/test_ai_cooldown.py` (63 tests) covers the AI cooldown (Retry-After, exponential backoff,
   jitter bounds, no requests during the cooldown, pending entries, recovery, fallback, clean logs) with a
-  fake clock; an autouse fixture blocks every real HTTP request, so no test can reach Gemini;
+  fake clock; an autouse fixture blocks every real HTTP request (except to a test's own fake server), so no test can reach Gemini;
   `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
-- **checkout-demo (46 tests)**: every chaos switch, the 400 limits (out of range, wrong JSON types, NaN,
+- **checkout-demo (85 tests)**: the admin endpoints (token right, wrong, empty, file missing; 409 on a short uptime;
+  202 followed by the exit; nothing secret in the logs), every chaos switch, the 400 limits (out of range, wrong JSON types, NaN,
   extra fields, broken JSON; no input echoed), reset, state in memory only, the metric series and histogram
   buckets, the traffic generator and its in-flight bound, with a fake clock (no real waiting).
 - **Prometheus rules**: `infra/prometheus/tests/checkout-demo-test.yml` (promtool): 30 % errors fire
   `CheckoutDemoHighErrorRate` after `for: 1m`, 5 % and no traffic never do; p95 latency and `up == 0`.
-- **Dashboard (27 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
+- **Dashboard (33 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
   fail the test): login success and failure, a 401 clears the token and returns to login, the token never
   reaches the URL, `localStorage`, request URLs, the page or the console, no approve/reject for VIEWER, the
   reason rules (reject, HIGH approve), clear 400/403/409 messages, execution polling, "Load more" with
   `nextCursor`, HTML from the API shown as text, auto-refresh only while visible, the AI cost windows, the alert
-  line of an incident from Alertmanager.
+  line of an incident from Alertmanager, the recovery badge and its polling.
 
 Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
 the run is then incomplete). CI does not allow that; see below.
@@ -774,10 +845,10 @@ the run is then incomplete). CI does not allow that; see below.
 
 | Job | Steps |
 |-----|-------|
-| `compose` | `docker compose ... config -q` for the default, `worker`, `worker` + `ai`, `+ ui` and all four profiles; checks that the default profile is still only `postgres redis`, that `ui` is `core-api dashboard postgres redis`, that `demo` is `alertmanager checkout-demo core-api postgres prometheus redis`, that every dashboard/demo port is bound to 127.0.0.1, that Prometheus and Alertmanager use pinned `v…` tags, and that the Alertmanager token is a read-only file mount (no token variable) |
+| `compose` | `docker compose ... config -q` for the default, `worker`, `worker` + `ai`, `+ ui` and all four profiles; checks that the default profile is still only `postgres redis`, that `ui` is `core-api dashboard postgres redis`, that `demo` is `alertmanager checkout-demo core-api postgres prometheus redis`, that every dashboard/demo port is bound to 127.0.0.1, that Prometheus and Alertmanager use pinned `v…` tags, that the Alertmanager token is a read-only file mount (no token variable), and that the executor is `simulated` by default, the restart token is mounted read-only into the worker and checkout-demo only, and no service gets the Docker socket |
 | `java` | Temurin JDK 25 (Maven cache keyed on `pom.xml`) → `docker info` → `mvn -B test` → report check |
 | `python` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `docker info` → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check |
-| `checkout-demo` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check (`tests.test_app=46`) |
+| `checkout-demo` | Python 3.14 (pip cache keyed on `pyproject.toml`) → `pip install -e ".[dev]"` → `python -m pytest --junitxml=...` → report check (`tests.test_app=46`, `tests.test_admin=39`) |
 | `monitoring` | Reads the Prometheus and Alertmanager images from the resolved Compose config (so the checks use the same versions) → `promtool check config` → `promtool check rules` → `promtool test rules` → `amtool check-config` with a dummy token file created for that step only |
 | `dashboard` | Node.js latest LTS (`lts/*`, npm cache keyed on `package-lock.json`) → `npm ci` → lint → typecheck → test (Vitest, fake API) → build |
 
@@ -788,12 +859,12 @@ passing green with skipped integration tests. When adding integration tests, rai
 `ci.yml`. Test reports are uploaded as artifacts when a job fails.
 
 The workflow uses a read-only token (`permissions: contents: read`, `persist-credentials: false`) and
-no secrets: pytest runs with `PROCESSOR_MODE=placeholder` and empty `GEMINI_API_KEY` /
+no secrets and restarts nothing: pytest runs with `PROCESSOR_MODE=placeholder`, `REMEDIATION_EXECUTOR=simulated` and empty `GEMINI_API_KEY` /
 `LITELLM_MASTER_KEY`, LiteLLM is mocked, and real network calls fail the test. Test databases are
 throwaway containers. The Python report check also expects `tests.test_ai_eval=34`, `tests.test_ai_cooldown=63`, `tests.test_deepseek_provider=29`, `tests.test_ai_usage_persistence=11` and
-`tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14` and
-`tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
-`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=6`, `SecurityIntegrationTest=67`,
+`tests.test_remediation_persistence=10`, `tests.test_remediation_execution_persistence=14`,
+`tests.test_remediation_verification_persistence=26`, `tests.test_http_restart=88` and `tests.test_enqueue_approved=5`, and the Java check `AiUsageIntegrationTest=7`,
+`RemediationIntegrationTest=12`, `RemediationExecutionIntegrationTest=8`, `SecurityIntegrationTest=67`,
 `IncidentListIntegrationTest=17`, `AlertmanagerWebhookIntegrationTest=12`,
 `TokenCliIntegrationTest=5` and `ApiTokenLogSafetyIntegrationTest=1`. The
 compose job also checks the resolved config: `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` go to the `litellm`

@@ -1,9 +1,10 @@
 """Entry point: `python -m agent_worker.main` (or the `agent-worker` script).
 
-Runs two consumers in one process, each in its own thread with its own Redis client and PostgreSQL pool:
+Runs three loops in one process, each in its own thread with its own connections:
   * incident.created     -> investigations (+ remediation proposals)  [StreamConsumer]
-  * remediation.approved -> simulated execution of APPROVED proposals [RemediationExecutionConsumer]
-When either loop ends (shutdown signal, or a dependency that stayed down), the other is stopped too, so the
+  * remediation.approved -> execution of APPROVED proposals           [RemediationExecutionConsumer]
+  * PostgreSQL, every 15 s -> did the alert resolve after a restart?  [RecoveryVerifier]
+When any loop ends (shutdown signal, or a dependency that stayed down), the others are stopped too, so the
 container restarts the whole worker.
 """
 
@@ -15,6 +16,7 @@ import sys
 import threading
 from collections.abc import Callable
 from types import FrameType
+from typing import Protocol
 
 import redis
 from redis.backoff import NoBackoff
@@ -26,10 +28,15 @@ from agent_worker.execution_store import PostgresExecutionRepository
 from agent_worker.executor import build_executor
 from agent_worker.persistence import PostgresInvestigationRepository, build_pool
 from agent_worker.processor import InvestigationProcessor, PlaceholderInvestigationProcessor
-from agent_worker.redis_consumer import DependencyUnavailableError, ReconnectingConsumer, StreamConsumer
+from agent_worker.recovery_verifier import PostgresVerificationRepository, RecoveryVerifier
+from agent_worker.redis_consumer import DependencyUnavailableError, StreamConsumer
 from agent_worker.remediation_executor import RemediationExecutionConsumer
 
 log = logging.getLogger("agent_worker")
+
+
+class Loop(Protocol):
+    def run(self, stop: threading.Event) -> None: ...
 
 
 def install_signal_handlers(stop: threading.Event) -> Callable[[int, FrameType | None], None]:
@@ -105,17 +112,28 @@ def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
                  settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
         log.info("remediation proposals: stored for human approval, expire after %dh",
                  settings.remediation_proposal_ttl_hours)
-    log.info("remediation executor=%s (simulated: no real infrastructure is touched) stream=%s group=%s "
-             "fail_actions=%s", settings.remediation_executor, settings.remediation_stream_key,
-             settings.remediation_consumer_group, ",".join(settings.simulated_executor_fail_actions) or "none")
+    log.info("remediation executor=%s (%s) stream=%s group=%s fail_actions=%s", settings.remediation_executor,
+             describe_executor(settings), settings.remediation_stream_key, settings.remediation_consumer_group,
+             ",".join(settings.simulated_executor_fail_actions) or "none")
+    if settings.remediation_executor == "hybrid" and not settings.remediation_restart_targets:
+        log.warning("REMEDIATION_EXECUTOR=hybrid with an empty REMEDIATION_RESTART_TARGETS: every action is simulated")
 
 
-def run_consumers(consumers: list[ReconnectingConsumer], stop: threading.Event) -> int:
+def describe_executor(settings: Settings) -> str:
+    targets = settings.remediation_restart_targets
+    if settings.remediation_executor == "simulated" or not targets:
+        return "simulated: no real infrastructure is touched"
+    return (f"REAL restarts of {', '.join(f'{name} via {url}' for name, url in targets)}; "
+            f"timeout {settings.remediation_restart_timeout_s:g}s, "
+            f"cooldown {settings.remediation_restart_cooldown_s:g}s; everything else is simulated")
+
+
+def run_consumers(consumers: list[Loop], stop: threading.Event) -> int:
     """Runs each consumer's loop in its own thread until `stop` is set. The first loop to end (normally or not)
     sets `stop` for the others. Returns 0 after a clean shutdown, 1 when a loop gave up or crashed."""
     failed: list[str] = []
 
-    def run(consumer: ReconnectingConsumer) -> None:
+    def run(consumer: Loop) -> None:
         try:
             consumer.run(stop)
         except DependencyUnavailableError:
@@ -170,11 +188,14 @@ def main() -> int:
     executor_client = build_client(settings)
     executor_pool = build_pool(settings)
     executions = RemediationExecutionConsumer(executor_client, settings, build_executor(settings),
-                                              PostgresExecutionRepository(executor_pool))
+                                              PostgresExecutionRepository(
+                                                  executor_pool, settings.remediation_verify_timeout_s))
+    verifier_pool = build_pool(settings)
+    verifier = RecoveryVerifier(PostgresVerificationRepository(verifier_pool))
     try:
-        return run_consumers([investigations, executions], stop)
+        return run_consumers([investigations, executions, verifier], stop)
     finally:
-        for resource in (pool, executor_pool, client, executor_client):
+        for resource in (pool, executor_pool, verifier_pool, client, executor_client):
             resource.close()
         close_processor()
 

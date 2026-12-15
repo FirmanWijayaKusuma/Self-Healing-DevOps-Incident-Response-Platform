@@ -2,7 +2,7 @@
 
 Used by the Docker Compose healthcheck. It checks the same things the worker's two consumers check before they
 poll: Redis answers PING and has both consumer groups (incident.created / incident-investigators and
-remediation.approved / remediation-executors), and PostgreSQL is reachable with the tables of V3, V5 and V6.
+remediation.approved / remediation-executors), and PostgreSQL is reachable with the tables of V3, V5, V6, V9 and V10.
 """
 
 from __future__ import annotations
