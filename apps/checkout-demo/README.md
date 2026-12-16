@@ -36,7 +36,7 @@ without any chaos. Nothing needs the Docker socket.
 
 - Both admin endpoints need `Authorization: Bearer <token>`. The token is the content of
   `CHECKOUT_DEMO_RESTART_TOKEN_FILE` (default `/run/secrets/checkout-demo-restart-token`; in Compose the read-only
-  mount of `infra/secrets/checkout-demo-restart-token`). How to create it: root README, "Demo: self-healing loop".
+  mount of `infra/secrets/checkout-demo-restart-token`). How to create it: `docs/operations.md`, "Demo: self-healing loop".
 - `503`: no usable token file (missing, empty, a directory, not printable ASCII). The service itself runs normally.
 - `401`: wrong or missing token. Neither the token nor the header is logged.
 - `409`: the process runs for less than 30 s, or a restart is already in progress.

@@ -129,7 +129,7 @@ services:
       SIMULATED_EXECUTOR_FAIL_ACTIONS: ${SIMULATED_EXECUTOR_FAIL_ACTIONS:-}  # e.g. SCALE_UP,CLEAR_CACHE: fail on purpose (demo)
     volumes:
       # Optional, only read in hybrid mode. Short syntax on purpose: a missing file must not stop the worker. Docker
-      # then creates an empty DIRECTORY with this name, so create the file before `up` (README, "Demo").
+      # then creates an empty DIRECTORY with this name, so create the file before `up` (docs/operations.md, "Demo").
       - ./secrets/checkout-demo-restart-token:/run/secrets/checkout-demo-restart-token:ro
     depends_on:
       redis:
