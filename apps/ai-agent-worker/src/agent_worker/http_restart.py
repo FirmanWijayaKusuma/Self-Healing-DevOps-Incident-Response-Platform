@@ -13,7 +13,7 @@ ExecutionFailedError, i.e. a FAILED execution for a human to look at. When the f
 service restarted (no answer to the POST, no healthy new process in time), the message starts with
 RESTART_UNCONFIRMED_PREFIX, which makes the execution count for the cooldown (agent_worker.execution_store).
 
-This is the only module besides the LiteLLM client that may use httpx (static test). The token is read from a file
+Only this module, the LiteLLM client and the metrics enricher may use httpx (static test). The token is read from a file
 per execution and goes into the Authorization header only: never into results, errors or logs. Errors name the
 exception type, not its text, because a client's error text can quote what it was sending.
 """

@@ -76,16 +76,19 @@ def build_processor(settings: Settings, redis_client: redis.Redis | None = None,
     client is given; always in the worker) -> the AI_PROVIDER's processor (Gemini or DeepSeek through
     LiteLLM). The gate sits inside the fallback, so during a cooldown the fallback answers at once without a
     request to LiteLLM. `usage_recorder` receives one ai_usage row per request actually sent (none during a
-    cooldown, none for the placeholder); the worker passes a best-effort PostgreSQL recorder."""
+    cooldown, none for the placeholder); the worker passes a best-effort PostgreSQL recorder. The metric snapshot is
+    taken inside the AI processor, so neither a cooldown nor the placeholder causes a Prometheus query."""
     if settings.processor_mode == "placeholder":
         return PlaceholderInvestigationProcessor(), lambda: None
 
     from agent_worker.ai_cooldown import AiCooldown, BackoffPolicy, CooldownGate
     from agent_worker.ai_processor import PROVIDER_PROCESSORS, FallbackProcessor, LiteLlmClient
+    from agent_worker.metrics_enricher import PrometheusMetricsEnricher
 
     client = LiteLlmClient(settings.litellm_base_url, settings.litellm_master_key, settings.ai_request_timeout_s)
     processor: InvestigationProcessor = PROVIDER_PROCESSORS[settings.ai_provider](
-        client, settings.ai_model_id, usage_recorder=usage_recorder, pricing=settings.pricing)
+        client, settings.ai_model_id, usage_recorder=usage_recorder, pricing=settings.pricing,
+        enricher=PrometheusMetricsEnricher(settings.prometheus_url) if settings.metrics_enrichment_enabled else None)
     if redis_client is not None:
         policy = BackoffPolicy(settings.ai_retry_base_delay_s, settings.ai_retry_max_delay_s,
                                settings.ai_retry_jitter_s)
@@ -110,6 +113,8 @@ def log_startup(settings: Settings, processor: InvestigationProcessor) -> None:
             "off (AI_PRICE_INPUT_PER_MTOK_USD / AI_PRICE_OUTPUT_PER_MTOK_USD not set)")
         log.info("ai retry: base=%gs max=%gs jitter=%gs", settings.ai_retry_base_delay_s,
                  settings.ai_retry_max_delay_s, settings.ai_retry_jitter_s)
+        log.info("metrics enrichment: %s", f"on (alertmanager incidents, {settings.prometheus_url})"
+                 if settings.metrics_enrichment_enabled else "off (METRICS_ENRICHMENT_ENABLED)")
         log.info("remediation proposals: stored for human approval, expire after %dh",
                  settings.remediation_proposal_ttl_hours)
     log.info("remediation executor=%s (%s) stream=%s group=%s fail_actions=%s", settings.remediation_executor,

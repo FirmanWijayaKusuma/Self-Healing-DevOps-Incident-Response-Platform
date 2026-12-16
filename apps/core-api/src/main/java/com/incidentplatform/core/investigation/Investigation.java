@@ -9,6 +9,7 @@ import jakarta.persistence.Table;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.hibernate.annotations.Immutable;
 import org.hibernate.annotations.JdbcTypeCode;
@@ -57,6 +58,11 @@ public class Investigation {
 
     @Column(name = "processor_version", nullable = false, length = 100)
     private String processorVersion;
+
+    /** Metric snapshot the AI received (V11); null when none was sent. */
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column
+    private Map<String, Object> evidence;
 
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
@@ -110,6 +116,10 @@ public class Investigation {
 
     public String getProcessorVersion() {
         return processorVersion;
+    }
+
+    public Map<String, Object> getEvidence() {
+        return evidence;
     }
 
     public Instant getCreatedAt() {

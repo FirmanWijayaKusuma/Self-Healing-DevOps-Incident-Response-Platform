@@ -1,6 +1,6 @@
 """PostgresInvestigationRepository against real PostgreSQL (Testcontainers).
 
-The schema comes from core-api's Flyway scripts (all of them, V1..V6), applied in order, so this test checks the
+The schema comes from core-api's Flyway scripts (all of them, V1..V11), applied in order, so this test checks the
 worker against the exact table the Java service creates and reads. Skipped when Docker is unavailable.
 """
 
@@ -27,7 +27,7 @@ from agent_worker.models import Severity
 from agent_worker.processor import PROCESSOR_NAME, InvestigationResult
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "core-api" / "src" / "main" / "resources" / "db" / "migration"
-LATEST_MIGRATION = 10
+LATEST_MIGRATION = 11
 
 
 def _docker_available() -> bool:
@@ -209,6 +209,51 @@ def test_check_ready_fails_before_v3_is_applied(postgres):
             repository.exists_for_event(uuid.uuid4())
     finally:
         pool.close()
+
+
+def test_a_database_without_v11_is_not_ready_and_a_save_is_retryable(postgres):
+    settings = _settings(postgres)
+    _apply_migrations(settings.postgres_conninfo, up_to=10)
+    pool = build_pool(settings)
+    try:
+        repository = PostgresInvestigationRepository(pool)
+        with pytest.raises(DatabaseUnavailableError, match="V11"):
+            repository.check_ready()
+        with pytest.raises(DatabaseUnavailableError, match="V11"):
+            repository.save(_record(_insert_incident(settings.postgres_conninfo)))
+    finally:
+        pool.close()
+
+
+EVIDENCE = {"source": "prometheus", "window": {"from": "2026-12-15T09:01:30Z", "to": "2026-12-15T09:16:30Z"},
+            "metrics": [{"name": "error_ratio", "unit": "ratio", "now": 0.52, "min": 0.0, "max": 0.52, "last": None}],
+            "topErrorTypes": [{"errorType": "db_timeout", "ratePerSecond": 2.31}]}
+
+
+def _evidence(conninfo: str, incident_id: uuid.UUID) -> tuple:
+    with psycopg.connect(conninfo) as conn:
+        return conn.execute("SELECT evidence, evidence IS NULL FROM investigations WHERE incident_id = %s",
+                            (incident_id,)).fetchone()
+
+
+def test_evidence_of_an_ai_result_is_stored_as_it_was_sent(settings, repository):
+    incident_id = _insert_incident(settings.postgres_conninfo)
+    result = InvestigationResult(
+        event_id=uuid.uuid4(), incident_id=incident_id, service_name="checkout-demo", severity=Severity.CRITICAL,
+        priority="P1", category="error-rate", summary="s", recommended_actions=("a",), confidence=0.6,
+        processor="litellm:deepseek/m", ai_generated=True, evidence=EVIDENCE)
+
+    assert repository.save(InvestigationRecord.completed(result)) is SaveResult.CREATED
+    assert _evidence(settings.postgres_conninfo, incident_id) == (EVIDENCE, False)
+
+
+def test_without_evidence_the_column_is_sql_null(settings, repository):
+    completed, failed = (_insert_incident(settings.postgres_conninfo) for _ in range(2))
+    repository.save(_record(completed))
+    repository.save(InvestigationRecord.failed(incident_id=failed, event_id=uuid.uuid4(), attempts=5, reason="boom",
+                                               processor_version=PROCESSOR_NAME))
+    for incident_id in (completed, failed):
+        assert _evidence(settings.postgres_conninfo, incident_id) == (None, True)
 
 
 def test_unreachable_database_is_retryable_error():

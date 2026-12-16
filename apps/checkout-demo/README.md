@@ -10,8 +10,8 @@ business logic: it exposes Prometheus metrics and chaos switches that make those
 | GET | `/healthz` | `200 {"status":"ok","bootId","startedAt"}`, or `503` while the `unhealthy` switch is on (Docker healthcheck) |
 | GET | `/metrics` | Prometheus text format |
 | POST | `/checkout` | One fake checkout: `200 {"status":"ok","orderId"}` or `500` when chaos makes it fail |
-| GET | `/chaos` | Current switches: `{"error_rate", "latency_ms", "unhealthy"}` |
-| POST | `/chaos/errors` | `{"rate": 0..1}`: share of checkouts that fail |
+| GET | `/chaos` | Current switches: `{"error_rate", "error_type", "latency_ms", "unhealthy"}` |
+| POST | `/chaos/errors` | `{"rate": 0..1, "errorType"?}`: share of checkouts that fail, and how they are counted: `db_timeout`, `payment_gateway_error`, `inventory_unavailable` or `internal_bug` (default, also when a later request leaves it out) |
 | POST | `/chaos/latency` | `{"ms": 0..5000}`: latency added to every checkout |
 | POST | `/chaos/unhealthy` | `{"enabled": true\|false}`: `/healthz` answers 503 |
 | POST | `/chaos/reset` | Back to a healthy service |
@@ -54,7 +54,7 @@ switches apply to that traffic too. At most 100 checkouts are in flight; above t
 
 | Metric | Type | Meaning |
 |--------|------|---------|
-| `checkout_requests_total{outcome="success"\|"error"}` | counter | Checkouts by outcome. Both series exist from the start |
+| `checkout_requests_total{outcome="success"\|"error", error_type}` | counter | Checkouts by outcome. `error_type` is the `errorType` of the chaos switch for an error and `none` for a success. The five series exist from the start and no request can add another one |
 | `checkout_request_duration_seconds` | histogram | Checkout duration, including injected latency |
 | `checkout_chaos_error_rate`, `checkout_chaos_latency_seconds`, `checkout_chaos_unhealthy` | gauge | The current switches, to see the chaos next to its effect |
 

@@ -4,8 +4,8 @@ Everything here is a simulation for the alerting demo:
 
 * ``POST /checkout`` and an internal traffic generator (default 5 checkouts per second, no HTTP involved) run the
   same checkout logic, so the metrics keep moving without a separate load generator.
-* Chaos switches change how that logic behaves: an error rate, an added latency and an "unhealthy" flag for
-  ``/healthz``. They live **only in memory**: restarting the process (or container) restores normal behaviour.
+* Chaos switches change how that logic behaves: an error rate (with the kind of error to report), an added latency
+  and an "unhealthy" flag for ``/healthz``. They live **only in memory**: restarting the process (or container) restores normal behaviour.
 * ``/admin/restart`` (token required, see ``checkout_demo.admin``) ends the process; the container's restart policy
   starts it again.
 * Latency is ``asyncio.sleep``: it holds no CPU and no memory. There is no real failure, leak or CPU burn.
@@ -25,6 +25,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal, get_args
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -44,6 +45,13 @@ MAX_TRAFFIC_RPS = 50.0
 MAX_IN_FLIGHT = 100
 DURATION_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0)
 
+# The fixed set of simulated failures. They become the metric label error_type, so a free value is never accepted:
+# every new value would be a new time series. Successful checkouts carry NO_ERROR.
+ErrorType = Literal["db_timeout", "payment_gateway_error", "inventory_unavailable", "internal_bug"]
+ERROR_TYPES: tuple[ErrorType, ...] = get_args(ErrorType)
+DEFAULT_ERROR_TYPE: ErrorType = "internal_bug"
+NO_ERROR = "none"
+
 Sleep = Callable[[float], Awaitable[None]]
 Clock = Callable[[], float]
 
@@ -53,6 +61,7 @@ class ChaosState:
     """Current chaos settings. Defaults are a healthy service."""
 
     error_rate: float = 0.0
+    error_type: ErrorType = DEFAULT_ERROR_TYPE
     latency_ms: int = 0
     unhealthy: bool = False
 
@@ -60,6 +69,8 @@ class ChaosState:
 class ErrorsSetting(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False, description="Share of checkouts that fail, 0..1")
+    error_type: ErrorType = Field(default=DEFAULT_ERROR_TYPE, alias="errorType",
+                                  description="How the failed checkouts are counted (label error_type)")
 
 
 class LatencySetting(BaseModel):
@@ -78,8 +89,8 @@ class Metrics:
     def __init__(self) -> None:
         self.registry = CollectorRegistry()
         self.requests = Counter(
-            "checkout_requests", "Checkout attempts by outcome (success or error).", ["outcome"],
-            registry=self.registry,
+            "checkout_requests", "Checkout attempts by outcome (success or error) and error type (none for a success).",
+            ["outcome", "error_type"], registry=self.registry,
         )
         self.duration = Histogram(
             "checkout_request_duration_seconds", "Checkout processing time, including injected latency.",
@@ -91,9 +102,10 @@ class Metrics:
             "checkout_chaos_latency_seconds", "Configured chaos latency.", registry=self.registry)
         self.chaos_unhealthy = Gauge(
             "checkout_chaos_unhealthy", "1 while /healthz is forced to 503.", registry=self.registry)
-        # Both series exist from the start (value 0), so rate() over the error series works from the first error.
-        for outcome in ("success", "error"):
-            self.requests.labels(outcome=outcome)
+        # Every series exists from the start (value 0), so rate() over an error series works from the first error.
+        self.requests.labels(outcome="success", error_type=NO_ERROR)
+        for error_type in ERROR_TYPES:
+            self.requests.labels(outcome="error", error_type=error_type)
 
     def show(self, chaos: ChaosState) -> None:
         self.chaos_error_rate.set(chaos.error_rate)
@@ -118,7 +130,10 @@ class Checkout:
             await self.sleep(self.chaos.latency_ms / 1000)
         failed = self.rng.random() < self.chaos.error_rate
         self.metrics.duration.observe(max(0.0, self.clock() - started))
-        self.metrics.requests.labels(outcome="error" if failed else "success").inc()
+        if failed:
+            self.metrics.requests.labels(outcome="error", error_type=self.chaos.error_type).inc()
+        else:
+            self.metrics.requests.labels(outcome="success", error_type=NO_ERROR).inc()
         return not failed
 
 
@@ -223,7 +238,7 @@ def create_app(
 
     @app.post("/chaos/errors")
     async def set_errors(setting: ErrorsSetting) -> dict[str, object]:
-        chaos.error_rate = setting.rate
+        chaos.error_rate, chaos.error_type = setting.rate, setting.error_type
         return changed("errors")
 
     @app.post("/chaos/latency")
@@ -239,8 +254,8 @@ def create_app(
     @app.post("/chaos/reset")
     async def reset() -> dict[str, object]:
         defaults = ChaosState()
-        chaos.error_rate, chaos.latency_ms, chaos.unhealthy = (
-            defaults.error_rate, defaults.latency_ms, defaults.unhealthy)
+        chaos.error_rate, chaos.error_type, chaos.latency_ms, chaos.unhealthy = (
+            defaults.error_rate, defaults.error_type, defaults.latency_ms, defaults.unhealthy)
         return changed("reset")
 
     return app

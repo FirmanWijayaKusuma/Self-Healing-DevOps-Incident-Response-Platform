@@ -65,6 +65,29 @@ export interface Incident {
   alert?: IncidentAlert | null
 }
 
+/** One metric of the snapshot; null = no value (e.g. `now` of a service that is down). */
+export interface MetricSummary {
+  name: string
+  unit: string
+  now: number | null
+  min: number | null
+  max: number | null
+  last: number | null
+}
+
+export interface ErrorTypeRate {
+  errorType: string
+  ratePerSecond: number
+}
+
+/** The Prometheus metrics the worker sent to the AI with the incident. */
+export interface InvestigationEvidence {
+  source: string
+  window: { from: string; to: string; stepSeconds: number; incidentAgeSeconds: number }
+  metrics: MetricSummary[]
+  topErrorTypes: ErrorTypeRate[]
+}
+
 export interface Investigation {
   id: string
   incidentId: string
@@ -77,6 +100,8 @@ export interface Investigation {
   priority: string | null
   category: string | null
   processorVersion: string
+  /** null (or absent, before Task 010) when no metrics were sent to the AI. */
+  evidence?: InvestigationEvidence | null
   createdAt: string
   updatedAt: string
 }

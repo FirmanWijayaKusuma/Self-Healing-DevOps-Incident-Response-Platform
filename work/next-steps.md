@@ -52,6 +52,9 @@ included, and verify `graphify-out/` remains ignored.
 
 ### 7. Enrich alert incidents (added 2026-12-14, from the Task 008 smoke test)
 
+**Done in Task 010 (2026-12-15)**, in the worker, not in `rawPayload`: see `docs/architecture.md`, "Metric evidence
+(Prometheus)". Still open from this item: a summary of the recent error *messages* (today only the error types).
+
 Enrich alert incidents: attach a Prometheus metrics snapshot (error rate, p95 latency and request rate over the last 5 minutes) and a summary of the service's most recent errors to `rawPayload`, so the AI has material for a root cause. Today an Alertmanager incident carries only labels and annotations: the Task 008 smoke test got confidence 15 % and an empty `rootCause`.
 
 Notes for the design:

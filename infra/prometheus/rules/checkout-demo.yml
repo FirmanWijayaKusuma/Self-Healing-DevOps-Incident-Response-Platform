@@ -6,7 +6,8 @@ groups:
   - name: checkout-demo
     rules:
       - alert: CheckoutDemoHighErrorRate
-        # Share of failed checkouts over the last minute. No traffic gives NaN, which never fires.
+        # Share of failed checkouts over the last minute, all error types (label error_type) together: one alert per
+        # episode, whatever fails. No traffic gives NaN, which never fires.
         expr: |
           sum(rate(checkout_requests_total{job="checkout-demo", outcome="error"}[1m]))
             /

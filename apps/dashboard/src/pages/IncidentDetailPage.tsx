@@ -22,6 +22,7 @@ import {
 } from '../components/ui'
 import { Link } from '../router'
 import { DecisionPanel, type Decision } from './DecisionPanel'
+import { Evidence } from './Evidence'
 
 export const EXECUTION_POLL_MS = 2_000
 // Longer than a real restart may take (REMEDIATION_RESTART_TIMEOUT_S, default 60 s).
@@ -303,6 +304,8 @@ export function IncidentDetailPage({ id }: { id: string }) {
           <p className="muted">No investigation stored yet. The worker writes it after processing the incident.</p>
         )}
       </section>
+
+      {investigation && <Evidence evidence={investigation.evidence ?? null} />}
 
       <section aria-labelledby="proposals-heading">
         <h2 id="proposals-heading">Remediation proposals</h2>

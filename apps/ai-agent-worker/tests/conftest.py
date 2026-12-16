@@ -54,7 +54,8 @@ class RealNetworkCallError(AssertionError):
     """A test tried to reach a real LiteLLM gateway / Gemini, or a real service."""
 
 
-# Ports on 127.0.0.1 of fake servers that a test started itself (test_http_restart.py); the only real HTTP allowed.
+# Ports on 127.0.0.1 of fake servers that a test started itself (test_http_restart.py, test_metrics_enricher.py); the
+# only real HTTP allowed.
 LOCAL_FAKE_SERVERS: set[int] = set()
 
 

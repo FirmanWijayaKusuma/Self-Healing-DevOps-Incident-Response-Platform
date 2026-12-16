@@ -1,7 +1,7 @@
-"""ai_usage against real PostgreSQL (Testcontainers) with core-api's Flyway scripts V1..V4 applied.
+"""ai_usage against real PostgreSQL (Testcontainers) with core-api's Flyway scripts applied.
 
 Checks the worker's INSERT against the exact V4 table, the schema constraints, and that the worker keeps
-working when V4 has not been applied yet. Skipped without Docker (CI fails on skips).
+working without the table ai_usage. Skipped without Docker (CI fails on skips).
 """
 
 from __future__ import annotations
@@ -17,7 +17,14 @@ import psycopg
 import pytest
 from conftest import make_fields, new_incident_envelope
 from test_ai_processor import MASTER_KEY, STREAM, VALID_ANSWER, FakeGateway, completion, consumer_for, error
-from test_persistence import _apply_migrations, _docker_available, _insert_incident, _settings, postgres  # noqa: F401
+from test_persistence import (  # noqa: F401
+    LATEST_MIGRATION,
+    _apply_migrations,
+    _docker_available,
+    _insert_incident,
+    _settings,
+    postgres,
+)
 
 from agent_worker.ai_processor import DeepSeekInvestigationProcessor, LiteLlmClient
 from agent_worker.ai_usage import (
@@ -40,7 +47,7 @@ PRICES = Pricing(Decimal("0.28"), Decimal("0.028"), Decimal("0.42"))
 @pytest.fixture
 def settings(postgres):  # noqa: F811 - module-scoped container from test_persistence
     settings = _settings(postgres)
-    _apply_migrations(settings.postgres_conninfo, up_to=4)
+    _apply_migrations(settings.postgres_conninfo, up_to=LATEST_MIGRATION)
     return settings
 
 
@@ -147,9 +154,11 @@ def test_end_to_end_investigation_and_usage_rows(settings, pool):
     assert status == (InvestigationStatus.COMPLETED.value,)
 
 
-def test_worker_keeps_working_when_v4_is_not_applied(postgres, caplog):  # noqa: F811
+def test_worker_keeps_working_without_the_usage_table(postgres, caplog):  # noqa: F811
     settings = _settings(postgres)
-    _apply_migrations(settings.postgres_conninfo, up_to=3)  # no ai_usage table
+    _apply_migrations(settings.postgres_conninfo, up_to=LATEST_MIGRATION)
+    with psycopg.connect(settings.postgres_conninfo, autocommit=True) as conn:
+        conn.execute("DROP TABLE ai_usage")
     pool = build_pool(settings)
     pool.wait(timeout=10)
     try:

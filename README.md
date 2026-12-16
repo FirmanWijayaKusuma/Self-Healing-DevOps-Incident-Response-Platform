@@ -17,7 +17,7 @@ Architecture: see [`docs/architecture.md`](docs/architecture.md).
 ## Layout
 
 ```text
-apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V10 in src/main/resources/db/migration)
+apps/core-api/            Spring Boot + Maven core API (Flyway migrations V1..V11 in src/main/resources/db/migration)
 apps/ai-agent-worker/     Python Redis Streams consumers: investigations, remediation execution and recovery verification (see its README)
 apps/dashboard/           Web dashboard: React + Vite + TypeScript, served by nginx (see "Dashboard")
 apps/checkout-demo/       Fake checkout service with metrics and chaos switches: the demo alert source (see its README)
@@ -49,7 +49,7 @@ curl localhost:8080/actuator/health/readiness
 ```
 
 Startup order is enforced by healthchecks: PostgreSQL healthy (Redis started) → core-api starts, Flyway
-applies V1..V10, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
+applies V1..V11, `/actuator/health/readiness` is `UP` → ai-agent-worker starts and becomes healthy. `--wait`
 returns once all four are healthy. No manual core-api run is needed.
 
 Infrastructure only, with core-api from your IDE or Maven (the default `up`, without a profile, still
@@ -223,6 +223,7 @@ whether the alert resolved afterwards (Task 009):
 ```text
 checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --webhook + INGEST token-->
   core-api POST /api/v1/alerts/alertmanager --> incident + incident.created --> worker --> dashboard
+                                        Prometheus <--metric snapshot (GET)--'
 ```
 
 | Alert | Condition | Severity → incident |
@@ -280,15 +281,19 @@ checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --we
    Every port is on 127.0.0.1: checkout-demo 8090, Prometheus 9090, Alertmanager 9093, dashboard 3000
    (`CHECKOUT_DEMO_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`, `DASHBOARD_PORT`).
 
-3. **Cause a problem.** Make 30 % of the checkouts fail (the built-in traffic runs 5 checkouts per second):
+3. **Cause a problem.** Make half of the checkouts fail with database timeouts (the built-in traffic runs 5 checkouts
+   per second):
 
    ```powershell
-   Invoke-RestMethod -Method Post http://127.0.0.1:8090/chaos/errors -ContentType 'application/json' -Body '{"rate": 0.3}'
+   Invoke-RestMethod -Method Post http://127.0.0.1:8090/chaos/errors -ContentType 'application/json' -Body '{"rate": 0.5, "errorType": "db_timeout"}'
    ```
 
    ```sh
-   curl -X POST 127.0.0.1:8090/chaos/errors -H 'Content-Type: application/json' -d '{"rate": 0.3}'
+   curl -X POST 127.0.0.1:8090/chaos/errors -H 'Content-Type: application/json' -d '{"rate": 0.5, "errorType": "db_timeout"}'
    ```
+
+   `errorType` is `db_timeout`, `payment_gateway_error`, `inventory_unavailable` or `internal_bug` (the default). It
+   only changes the label `error_type` of `checkout_requests_total`: the material for the AI's root cause in step 5.
 
    Other switches: `/chaos/latency` `{"ms": 1500}` (→ `CheckoutDemoHighLatency`) and `/chaos/unhealthy`
    `{"enabled": true}` (`/healthz` answers 503). For `CheckoutDemoDown`, stop the target:
@@ -307,6 +312,10 @@ checkout-demo --/metrics (5 s)--> Prometheus --rules (15 s)--> Alertmanager --we
      title. Its detail page shows the line "Alert CheckoutDemoHighErrorRate: FIRING".
    - The worker investigates it and proposes actions. The AI also gets the alert's `description` and `runbook`
      annotations (sanitized); the runbook names the restart as the known remediation.
+   - With `PROCESSOR_MODE=ai` the worker first reads a metric snapshot from Prometheus. The section **Evidence** shows
+     what the AI received: request rate, error ratio and p95 latency (now, min, max, last over 15 minutes) and the top
+     error types, here `db_timeout`. Compare it with the **root cause**, which should name the metrics it rests on. No
+     Evidence section means that no snapshot was used (placeholder, or Prometheus did not answer; see the worker log).
    - Alertmanager repeats the notification every `group_interval` (30 s) while the alert fires. core-api only
      updates `last_seen_at` and creates **no** second incident.
 
@@ -370,6 +379,8 @@ docker compose -f infra/docker-compose.yml --profile worker --profile ai up -d -
 | `AI_RETRY_BASE_DELAY_S` | `30` | AI cooldown after the first transient failure (429, 503, timeout, connection error): no request to LiteLLM until it ends |
 | `AI_RETRY_MAX_DELAY_S` | `1800` | Cap of the cooldown, which doubles per consecutive failure; also caps `Retry-After` / Gemini `retryDelay` |
 | `AI_RETRY_JITTER_S` | `5` | Random spread so several workers do not retry at the same moment |
+| `METRICS_ENRICHMENT_ENABLED` | `true` in Compose, `false` for a host-run worker | Read a metric snapshot from Prometheus before the AI investigates an Alertmanager incident. Set `false` when you run no Prometheus (profile `demo`) |
+| `PROMETHEUS_URL` | `http://prometheus:9090` | Where the snapshot comes from (`http://localhost:9090` for a host-run worker). No credentials, path or query |
 
 What leaves the worker: only an allowlisted, redacted context (`source`, `serviceName`, `severity`,
 `title`, `alertname`, error type, a log excerpt of the first 20 + last 20 lines, at most 3000
@@ -378,10 +389,16 @@ over 1 MiB contributes no log at all); credentials, tokens, keys, private-key bl
 phone/card/ID numbers and IP addresses are replaced by markers. Truncation is deterministic and the
 context lists which fields were cut.
 
+For an Alertmanager incident of `checkout-demo` the worker also sends a **metric snapshot** (at most 1500 characters):
+aggregated numbers, error type names and the time window. It comes from four fixed Prometheus queries; nothing from the
+incident becomes part of a query. It goes through the same sanitizer, and the same snapshot is stored with the
+investigation (`evidence`). If Prometheus does not answer within 3 seconds in total, the worker logs a warning and
+investigates without it. Details: [`docs/architecture.md`](docs/architecture.md#metric-evidence-prometheus).
+
 AI safety: incident content is treated as untrusted data. Prompt-injection phrases and chat-role tags
 are replaced by `[FILTERED]`; the system prompt is static (no incident data, keys or internal details);
-the data goes inside one `<incident_data>` block whose delimiters cannot be forged from the data. Gemini
-must answer with JSON (`summary`, `rootCause`, `confidence` 0–1, `recommendedActions` (strings),
+the data goes inside one `<incident_data>` block (metrics in their own `<metric_evidence>` block) whose delimiters
+cannot be forged from the data. The model must answer with JSON (`summary`, `rootCause`, `confidence` 0–1, `recommendedActions` (strings),
 `priority` P1–P4, `category`), validated strictly (extra or duplicate keys, prose around a code fence,
 or an echoed system prompt are rejected) before anything is stored. Invalid output is never stored as
 `COMPLETED`. Prompts and answers are never logged. Details:
@@ -517,7 +534,7 @@ Any refusal (401, 409), timeout or connection error is a FAILED execution. There
 cooldown is read from `remediation_executions`, so it survives worker restarts and holds between several workers.
 
 There is no access to the Docker socket, no `subprocess` and no Docker or Kubernetes client anywhere; a static test
-enforces it and allows `httpx` only in the restart executor and the LiteLLM client. Why, and what a production setup
+enforces it and allows `httpx` only in the restart executor, the LiteLLM client and the metrics enricher. Why, and what a production setup
 would use instead: [docs/architecture.md](docs/architecture.md), "Real restart without the Docker socket".
 
 **Recovery verification.** Every successful `RESTART_SERVICE` (real or simulated) gets a row in
@@ -562,7 +579,7 @@ python -m agent_worker.enqueue_approved --apply    # one outbox event + one audi
 | core-api `/actuator/health` (diagnostic; components only for ADMIN tokens) | all components | 503, `redis: DOWN` | 503 |
 | core-api `/actuator/health/liveness` | process state | 200 | 200 |
 | core-api `/actuator/health/readiness` (Compose healthcheck) | app state + PostgreSQL | **200**: incidents are accepted, events wait in the outbox | 503 (within ~3 s) |
-| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions`, `alert_receipts`, `remediation_verifications` (V3, V5, V6, V9, V10) | unhealthy | unhealthy |
+| worker `python -m agent_worker.health` (Compose healthcheck) | Redis + both consumer groups (`incident-investigators`, `remediation-executors`), PostgreSQL + `investigations`, `remediation_proposals`, `audit_logs`, `remediation_executions`, `alert_receipts`, `remediation_verifications` (V3, V5, V6, V9, V10) and the column `investigations.evidence` (V11) | unhealthy | unhealthy |
 
 core-api does not need Redis to serve requests: the outbox keeps every event and retries until Redis is
 back. The worker cannot do anything without either dependency, so both are mandatory for it.
@@ -582,7 +599,7 @@ Every endpoint except the health ones needs `Authorization: Bearer <token>`: 401
 | POST   | `/api/v1/alerts/alertmanager` | INGEST, ADMIN | Alertmanager webhook (payload version 4). Per alert: `firing` with a new episode (fingerprint + `startsAt`) → incident (same path as `POST /incidents`; `serviceName` = label `service`, severity from label `severity`: critical→CRITICAL, high→HIGH, warning→MEDIUM, info→LOW, else MEDIUM; title = annotation `summary`, else `alertname`); a known episode → only `last_seen_at`; `resolved` → episode RESOLVED + audit row `ALERT_RESOLVED`. 200 `{"created", "deduplicated", "resolved", "ignored", "skipped", "incidentIds", "skippedAlerts": [{"index", "reason"}]}`. An alert without label `service` or otherwise malformed is skipped, the rest of the batch still runs. 400 `Invalid alert payload` (not JSON, `version` ≠ "4", `alerts` not an array, more than 100 alerts); 413 for a body over 256 KB |
 | GET    | `/api/v1/incidents?limit=&cursor=&severity=&serviceName=&investigationStatus=` | VIEWER, APPROVER, ADMIN | Newest first: `{"items": [...], "nextCursor"}`. Keyset pagination on `(createdAt, id)`: pass `nextCursor` back as `cursor` (opaque; null on the last page). `limit` 1..100 (default 20); filters `severity`, `serviceName` (exact) and `investigationStatus` (`COMPLETED`, `FAILED`, `PENDING` = no investigation yet). Each item: `id`, `source`, `serviceName`, `severity`, `title`, `createdAt`, `investigation` (`status`, `priority`, `category`, `processorVersion`, or null) and `pendingProposals` (PROPOSED and not expired). 400 `Invalid query` for a bad parameter or cursor |
 | GET    | `/api/v1/incidents/{id}`   | VIEWER, APPROVER, ADMIN | 200, or 404 problem+json when missing. `alert` is null, or for an incident from Alertmanager `{"status": "FIRING"\|"RESOLVED", "alertname", "fingerprint", "startsAt", "lastSeenAt", "resolvedAt"}` |
-| GET    | `/api/v1/incidents/{id}/investigation` | VIEWER, APPROVER, ADMIN | 200; 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
+| GET    | `/api/v1/incidents/{id}/investigation` | VIEWER, APPROVER, ADMIN | 200, with `evidence` (the metric snapshot the AI received: `source`, `window`, `metrics`, `topErrorTypes`; null when there was none); 404 `Investigation not found` (not stored yet); 404 `Incident not found`; 400 malformed UUID |
 | GET    | `/api/v1/ai-usage/summary?from=&to=` | VIEWER, APPROVER, ADMIN | AI gateway usage in `[from, to)` (ISO-8601 with offset; default last 24 h; at most 31 days); 400 `Invalid time range` |
 | GET    | `/api/v1/incidents/{id}/remediations` | VIEWER, APPROVER, ADMIN | Remediation proposals of the incident (status `EXPIRED` once past `expiresAt`); 404 `Incident not found` |
 | POST   | `/api/v1/remediations/{id}/approve` | APPROVER, ADMIN | Optional body `{"reason"}`; actor = the token's user. 200; 400 missing `reason` for HIGH risk, or `actor` in the body; 404; 409 already decided / expired / no longer valid for the catalog. Records the decision and queues `remediation.approved` (outbox) |
@@ -764,10 +781,10 @@ docker compose -f infra/docker-compose.yml --profile ui build dashboard
 
 What the suites cover:
 
-- **Java (255 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
+- **Java (258 tests)**: unit and `@WebMvcTest` tests (with the real `SecurityConfig` and a fake token
   authenticator), plus Testcontainers integration tests:
   `IncidentApiIntegrationTest`, `OutboxIntegrationTest`, `OutboxFailureIntegrationTest`,
-  `InvestigationIntegrationTest` (V3 schema and read endpoint), `AiUsageIntegrationTest` (V4 schema and
+  `InvestigationIntegrationTest` (11 tests: V3 and V11 schema, read endpoint with and without `evidence`), `AiUsageIntegrationTest` (V4 schema and
   the usage summary), `RemediationIntegrationTest` (12 tests: V5 schema, approve/reject with audit rows,
   reason rules, expiry, a real concurrent double approval with one 200 and one 409, append-only
   audit_logs, exactly one outbox event per approval), `RemediationExecutionIntegrationTest` (8 tests:
@@ -789,11 +806,15 @@ What the suites cover:
   and `ApiTokenLogSafetyIntegrationTest` (no token in the logs at TRACE, for accepted and refused requests
   and the CLI). They use the `test` profile, which turns off the scheduled outbox publisher; tests call
   `OutboxPublisher` directly. The auto-configured MockMvc sends an ADMIN token by default (`TestApiTokens`).
-- **Python (689 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
+- **Python (814 tests)**: `fakeredis` and an in-memory repository for the consumer and health logic;
   `tests/test_sanitizer.py` and `tests/test_ai_processor.py` cover the sanitizer and the Gemini processor
   with LiteLLM mocked (`httpx.MockTransport`; no API key or network needed); `tests/test_ai_eval.py`
-  (34 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
-  injection, fake credentials, PII, long log, oversized payload, invalid/empty/leaking model answers);
+  (37 tests) runs the evaluation fixtures in `tests/fixtures/ai_eval/` (normal incident, prompt
+  injection, fake credentials, PII, long log, oversized payload, an alert with a metric snapshot dominated by
+  `db_timeout`, invalid/empty/leaking model answers);
+  `tests/test_metrics_enricher.py` (119 tests) covers the metric snapshot against a fake Prometheus on 127.0.0.1 (the
+  exact queries, the summary, injection attempts through the service name, timeout, non-200, redirect, oversized and
+  broken answers, no data) and that a failure never fails the investigation or counts as an attempt;
   `tests/test_ai_usage.py` (48 tests) covers usage parsing, latency, cost estimates and best-effort
   recording; `tests/test_ai_usage_persistence.py` (11 tests) writes `ai_usage` rows to a Testcontainers
   PostgreSQL with V1..V4 applied (and checks the worker without V4);
@@ -809,7 +830,7 @@ What the suites cover:
   `tests/test_remediation_executor.py` (44 tests) covers the simulated executor, its settings (an unknown
   `REMEDIATION_EXECUTOR` stops startup), the event contract against the Java record, refusal rules, outages
   (event pending, executor not called), the multi-thread run loop, and the static "no subprocess/Docker/
-  Kubernetes, httpx only in two modules" check; `tests/test_remediation_execution_persistence.py` (14 tests) executes against a
+  Kubernetes, httpx only in three modules" check; `tests/test_remediation_execution_persistence.py` (14 tests) executes against a
   Testcontainers PostgreSQL with V1..V6 (SUCCEEDED/FAILED with audit rows, duplicates run once, a stale
   RUNNING row becomes FAILED "interrupted" without re-running, refused proposals are dead-lettered);
   `tests/test_enqueue_approved.py` (5 tests) checks that the dry-run writes nothing, that `--apply` is
@@ -820,20 +841,20 @@ What the suites cover:
   `tests/test_ai_cooldown.py` (63 tests) covers the AI cooldown (Retry-After, exponential backoff,
   jitter bounds, no requests during the cooldown, pending entries, recovery, fallback, clean logs) with a
   fake clock; an autouse fixture blocks every real HTTP request (except to a test's own fake server), so no test can reach Gemini;
-  `tests/test_persistence.py` (11 tests) and `tests/test_backfill.py` (13 tests) run against a
+  `tests/test_persistence.py` (14 tests) and `tests/test_backfill.py` (13 tests) run against a
   Testcontainers PostgreSQL with core-api's Flyway scripts applied.
-- **checkout-demo (85 tests)**: the admin endpoints (token right, wrong, empty, file missing; 409 on a short uptime;
+- **checkout-demo (99 tests)**: the admin endpoints (token right, wrong, empty, file missing; 409 on a short uptime;
   202 followed by the exit; nothing secret in the logs), every chaos switch, the 400 limits (out of range, wrong JSON types, NaN,
-  extra fields, broken JSON; no input echoed), reset, state in memory only, the metric series and histogram
+  extra fields, an unknown `errorType`, broken JSON; no input echoed), reset, state in memory only, the metric series and histogram
   buckets, the traffic generator and its in-flight bound, with a fake clock (no real waiting).
 - **Prometheus rules**: `infra/prometheus/tests/checkout-demo-test.yml` (promtool): 30 % errors fire
   `CheckoutDemoHighErrorRate` after `for: 1m`, 5 % and no traffic never do; p95 latency and `up == 0`.
-- **Dashboard (33 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
+- **Dashboard (41 tests)**: Vitest + React Testing Library against a fake API (MSW; unknown requests
   fail the test): login success and failure, a 401 clears the token and returns to login, the token never
   reaches the URL, `localStorage`, request URLs, the page or the console, no approve/reject for VIEWER, the
   reason rules (reject, HIGH approve), clear 400/403/409 messages, execution polling, "Load more" with
   `nextCursor`, HTML from the API shown as text, auto-refresh only while visible, the AI cost windows, the alert
-  line of an incident from Alertmanager, the recovery badge and its polling.
+  line of an incident from Alertmanager, the recovery badge and its polling, the Evidence section.
 
 Without a reachable Docker daemon the integration tests **skip themselves** (locally convenient, but
 the run is then incomplete). CI does not allow that; see below.

@@ -28,6 +28,7 @@ dead-letter and AI cooldown; only the `model` field of the request differs.
 
 ```text
 incident.created event
+   ├─ metrics_enricher (optional)        snapshot from Prometheus → sanitizer.evidence_context(); a failure = no snapshot
    └─ sanitizer.incident_context()      allowlist + redaction + injection filter + deterministic limits
         └─ POST {LITELLM_BASE_URL}/v1/chat/completions   Bearer LITELLM_MASTER_KEY, model <AI_PROVIDER>/<model>,
              │                                           response_format json_object, timeout AI_REQUEST_TIMEOUT_S
@@ -72,14 +73,32 @@ Pipeline per string: *extract → redact → neutralize → clean → truncate*.
 | `MAX_LOG_LINE_CHARS` | 300 | each log line (raw lines pre-cut at 1200 on a whitespace boundary) |
 | `MAX_LOG_CHARS` | 3000 | log excerpt |
 | `MAX_CONTEXT_CHARS` | 4000 | whole context as compact JSON; the log excerpt is shrunk, then dropped; then the annotations |
+| `MAX_EVIDENCE_TEXT` | 60 | each string of the metric snapshot |
+| `MAX_EVIDENCE_CHARS` | 1500 | whole metric snapshot as compact JSON; error types are dropped from the end, else there is no snapshot |
 
 Head and tail lines are selected before redaction (fast on large logs) and redacted as separate blocks,
 so a secret split by the omission marker cannot leak.
 
-**Prompt** (`PROMPT_VERSION = "v4"`). The system prompt is a static constant with no incident data,
+**Metric evidence** (`agent_worker/metrics_enricher.py`). Before the AI request for an incident with source
+`alertmanager` and a service in `TEMPLATES` (today `checkout-demo`), the worker reads a snapshot from Prometheus: request
+rate, error ratio and p95 latency (`now`, `min`, `max`, `last` over 15 minutes, step 30 s) and the top 3 error types over
+5 minutes.
+
+- The PromQL is fixed in the code. The incident's service name only selects a template by exact match; it never becomes
+  part of a query.
+- Only `GET /api/v1/query` and `/api/v1/query_range`, no redirects, at most 64 KiB per answer, 3 s for everything.
+- Any failure is a WARNING (`no metric snapshot, investigating without it …`) and the investigation goes on without it.
+  It is not a processing attempt. No query is sent during the AI cooldown or in placeholder mode.
+- The sanitized snapshot goes into its own `<metric_evidence>` block, and the same JSON is stored in
+  `investigations.evidence` (V11). The fallback's result has none.
+- To support another service: add a `ServiceTemplate` and a test. Why fixed templates: `docs/architecture.md`, "Metric
+  evidence (Prometheus)".
+
+**Prompt** (`PROMPT_VERSION = "v5"`). The system prompt is a static constant with no incident data,
 settings or keys; it declares the data untrusted and tells the model never to repeat its instructions.
 The user message puts the context in one `<incident_data>` … `</incident_data>` block, JSON-encoded
-with `<`, `>`, `&` escaped, so the data cannot close the block.
+with `<`, `>`, `&` escaped, so the data cannot close the block. Since `v5` the prompt explains the metric evidence: base
+`rootCause` on it, name the supporting metrics, calibrate `confidence`. The answer schema did not change.
 
 **Answer schema** (`AiInvestigation`, strict, extra and duplicate keys rejected, at most 16 000 characters):
 
@@ -208,8 +227,8 @@ deterministic result per action:
 It fails on purpose for the actions in `SIMULATED_EXECUTOR_FAIL_ACTIONS`. `REMEDIATION_EXECUTOR` accepts
 `simulated` and `hybrid`; any other value stops the worker at startup (exit 2, `agent-worker: invalid
 configuration: REMEDIATION_EXECUTOR must be one of ('simulated', 'hybrid') ...`). No module of the package imports
-`subprocess`, a Docker or Kubernetes client, or calls `os.system`, and only `http_restart.py` and
-`ai_processor.py` use `httpx`; `tests/test_remediation_executor.py` checks this statically.
+`subprocess`, a Docker or Kubernetes client, or calls `os.system`, and only `http_restart.py`, `ai_processor.py` and
+`metrics_enricher.py` use `httpx`; `tests/test_remediation_executor.py` checks this statically.
 
 ### Real restart (hybrid)
 
@@ -296,7 +315,7 @@ incident.created stream
 - **Ack only on success**: failed processing or a failed database write is not acknowledged. The entry
   stays in the group's pending list and is reclaimed by `XAUTOCLAIM` after `CLAIM_MIN_IDLE_MS`.
 - **Readiness**: before polling (and after every outage) each consumer checks Redis (ping + its consumer
-  group) and PostgreSQL (connection + tables: `investigations` (V3), `remediation_proposals` and
+  group) and PostgreSQL (connection + tables: `investigations` (V3, with the column `evidence` of V11), `remediation_proposals` and
   `audit_logs` (V5) for the incident consumer; `remediation_proposals`, `audit_logs` and
   `remediation_executions` (V6), `alert_receipts` (V9) and `remediation_verifications` (V10) for the executor). Until core-api has applied the migrations, the worker waits. (In Compose it also starts only after core-api is healthy.)
 - **Connection loss (Redis or PostgreSQL)**: the redis-py built-in retry is turned off (it silently
@@ -316,7 +335,7 @@ python -m agent_worker.health   # prints "ready" and exits 0, or lists the probl
 ```
 
 Used as the Compose healthcheck of the `ai-agent-worker` service. It checks both consumer groups and the
-tables of V3, V5, V6, V9 and V10. Redis and PostgreSQL are both mandatory: the worker is unhealthy when either is down (unlike core-api readiness, which ignores
+tables of V3, V5, V6, V9 and V10 and the V11 column. Redis and PostgreSQL are both mandatory: the worker is unhealthy when either is down (unlike core-api readiness, which ignores
 Redis). The probe's Redis client has redis-py retries turned off, so an unreachable dependency fails
 within a few seconds, inside the healthcheck timeout (10 s).
 
@@ -335,7 +354,7 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `BATCH_SIZE` | `10` |
 | `BLOCK_MS` | `2000` (XREADGROUP block; also bounds shutdown latency) |
 | `CLAIM_MIN_IDLE_MS` | `30000` (delay before a failed or abandoned entry is retried) |
-| `LOCK_TTL_MS` | `60000` (must exceed the longest processing time) |
+| `LOCK_TTL_MS` | `60000` (must exceed the longest processing time; 5 s are added for investigations when metric evidence is on) |
 | `MAX_DELIVERY_ATTEMPTS` | `5` (processing attempts before `FAILED` + dead-letter; outages do not count) |
 | `RECONNECT_MAX_ATTEMPTS` | `10` (applies to Redis and PostgreSQL) |
 | `RECONNECT_INITIAL_DELAY_S` / `RECONNECT_MAX_DELAY_S` | `1` / `30` |
@@ -354,6 +373,8 @@ within a few seconds, inside the healthcheck timeout (10 s).
 | `AI_PRICE_INPUT_PER_MTOK_USD` | empty (USD per million input tokens, from the provider's pricing page; empty = no cost estimate) |
 | `AI_PRICE_CACHED_INPUT_PER_MTOK_USD` | empty (cache-hit input tokens; empty = priced as normal input) |
 | `AI_PRICE_OUTPUT_PER_MTOK_USD` | empty (USD per million output tokens; empty = no cost estimate) |
+| `METRICS_ENRICHMENT_ENABLED` | `false` (`true` or `false`; Compose: `true`) |
+| `PROMETHEUS_URL` | `http://prometheus:9090` (host-run worker: `http://localhost:9090`; a plain http(s) URL without credentials, path or query) |
 | `REMEDIATION_PROPOSAL_TTL_HOURS` | `24` (1..720; a remediation proposal can be approved this long after it is stored) |
 | `REMEDIATION_EXECUTOR` | `simulated` (or `hybrid`; anything else stops the worker at startup) |
 | `REMEDIATION_RESTART_TARGETS` | empty (allowlist for `hybrid`, e.g. `checkout-demo=http://checkout-demo:8090`; comma-separated; malformed entries stop startup in both modes) |
@@ -452,12 +473,15 @@ limits / gateway errors left pending without using up attempts, the placeholder 
 settings validation.
 
 `tests/test_ai_eval.py` runs the evaluation fixtures in `tests/fixtures/ai_eval/*.json`: incidents
-(normal, prompt injection, fake credentials, PII, very long log, oversized payload) and model answers
+(normal, prompt injection, fake credentials, PII, very long log, oversized payload, an alert with a metric snapshot) and model answers
 (invalid JSON, empty, schema violation, prompt leak, fenced answer containing a secret). Each fixture
 states the expected outcome, what the request must and must not contain, and the stored result. Fake
 secrets are written as `{{FAKE_*}}` placeholders and expanded at test time, so the fixture files hold
 none. `tests/conftest.py` blocks all real HTTP except to a test's own fake server on 127.0.0.1, so the suite can never call
 Gemini.
+
+`tests/test_metrics_enricher.py` runs the enricher against a fake Prometheus on 127.0.0.1: the exact queries, the summary,
+injection attempts through the service name, timeouts, error answers, and that a failure never fails an investigation.
 
 `tests/test_remediation.py` covers the catalog, parameter validation, `proposedActions` handling (dropped
 items, clean logs, redaction, leaks, placeholder and fallback), the TTL setting, and compares the catalog
@@ -469,7 +493,7 @@ retry, rollback when a proposal is refused, append-only `audit_logs`, readiness 
 `REMEDIATION_EXECUTOR` stops startup), the payload against core-api's Java record, the refusal rules, the
 consumer with an in-memory repository (invalid events, refusals, Redis/PostgreSQL outages leave the event
 pending and the executor uncalled), the multi-thread run loop, and the static check that no module imports
-`subprocess`/Docker/Kubernetes and only two use `httpx`. `tests/test_http_restart.py` covers the real restart against a
+`subprocess`/Docker/Kubernetes and only three use `httpx`. `tests/test_http_restart.py` covers the real restart against a
 scripted transport and a fake server on 127.0.0.1, the routing, the allowlist and the token's secrecy;
 `tests/test_remediation_verification_persistence.py` the cooldown and the recovery verification on PostgreSQL. `tests/test_remediation_execution_persistence.py` runs the consumer
 against a Testcontainers PostgreSQL with V1..V6: `SUCCEEDED`/`FAILED` with their audit rows, duplicate

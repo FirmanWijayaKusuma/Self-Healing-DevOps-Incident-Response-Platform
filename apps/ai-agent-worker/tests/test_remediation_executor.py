@@ -486,8 +486,8 @@ def test_run_consumers_returns_0_after_a_clean_stop():
 # ---- no real infrastructure -----------------------------------------------------------------------------------
 
 FORBIDDEN_MODULES = {"subprocess", "docker", "kubernetes", "paramiko", "fabric", "ansible", "pexpect", "sh"}
-# The only modules that may use httpx: the restart of allowlisted services and the LiteLLM client.
-HTTPX_MODULES = {"http_restart.py", "ai_processor.py"}
+# The only modules that may use httpx: the restart of allowlisted services, the LiteLLM client and the metric snapshot.
+HTTPX_MODULES = {"http_restart.py", "ai_processor.py", "metrics_enricher.py"}
 # No other HTTP or socket client anywhere. config.py: urllib.parse (parses URLs) and socket.gethostname().
 NETWORK_MODULES = {"httpx", "requests", "urllib", "urllib3", "http", "socket", "aiohttp", "websockets"}
 NETWORK_EXCEPTIONS = {"config.py": {"urllib", "socket"}}
@@ -519,7 +519,7 @@ def test_worker_package_never_imports_process_container_or_cluster_clients():
                 assert (node.value.id, node.attr) not in FORBIDDEN_CALLS, f"{module.name}: {node.value.id}.{node.attr}"
 
 
-def test_httpx_is_used_by_two_modules_and_no_other_network_client_by_any():
+def test_httpx_is_used_by_three_modules_and_no_other_network_client_by_any():
     users = set()
     for module in sorted(PACKAGE.glob("*.py")):
         roots = imported_roots(ast.parse(module.read_text(encoding="utf-8")))

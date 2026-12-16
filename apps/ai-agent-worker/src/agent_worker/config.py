@@ -29,6 +29,8 @@ _COMPOSE_HOST = re.compile(r"[a-z](?:[a-z0-9_-]{0,61}[a-z0-9])?")
 # Added to the restart timeout for the Redis lock of an execution: the requests before the polling starts, a last
 # poll, and the database writes.
 EXECUTION_LOCK_MARGIN_S = 30
+# Added to the lock of an investigation when it may read metrics first (metrics_enricher.TOTAL_TIMEOUT_S, rounded up).
+ENRICHMENT_LOCK_MARGIN_S = 5
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,10 @@ class Settings:
     ai_price_input_per_mtok_usd: str = ""
     ai_price_cached_input_per_mtok_usd: str = ""
     ai_price_output_per_mtok_usd: str = ""
+    # Metric evidence for the AI (agent_worker.metrics_enricher): for alertmanager incidents of a service with a query
+    # template, read a snapshot from Prometheus first. Off by default here; Compose turns it on.
+    metrics_enrichment_enabled: bool = False
+    prometheus_url: str = "http://prometheus:9090"
     # Remediation proposals expire this many hours after they are stored (expires_at); core-api refuses to
     # approve an expired proposal. 1..720 (30 days).
     remediation_proposal_ttl_hours: int = 24
@@ -148,6 +154,21 @@ class Settings:
             raise ValueError(f"ai_provider must be one of {AI_PROVIDERS}, got '{self.ai_provider}'")
         if self.ai_enabled:
             self._validate_ai()
+        if self.metrics_enrichment_enabled:
+            self._validate_prometheus_url()
+
+    def _validate_prometheus_url(self) -> None:
+        # The message does not repeat the URL, which could contain credentials by mistake.
+        url = self.prometheus_url
+        try:
+            parts = urlsplit(url)
+            valid = (parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+                     and "@" not in parts.netloc and parts.path in ("", "/") and "?" not in url and "#" not in url
+                     and not any(ch.isspace() for ch in url))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("PROMETHEUS_URL must be a plain http(s)://host:port URL without credentials, path or query")
 
     def _validate_remediation_executor(self) -> None:
         from agent_worker.remediation import CATALOG
@@ -169,6 +190,12 @@ class Settings:
                    self.remediation_dead_letter_stream}
         if len(streams) != 4:
             raise ValueError("the incident and remediation streams (and their dead-letter streams) must differ")
+
+    @property
+    def investigation_lock_ttl_ms(self) -> int:
+        """Redis lock of one investigation: the AI request fits into lock_ttl_ms (see _validate_ai), the metric
+        snapshot before it needs its own time."""
+        return self.lock_ttl_ms + (ENRICHMENT_LOCK_MARGIN_S * 1000 if self.metrics_enrichment_enabled else 0)
 
     @property
     def execution_lock_ttl_ms(self) -> int:
@@ -286,6 +313,9 @@ class Settings:
             ai_price_input_per_mtok_usd=get("AI_PRICE_INPUT_PER_MTOK_USD", ""),
             ai_price_cached_input_per_mtok_usd=get("AI_PRICE_CACHED_INPUT_PER_MTOK_USD", ""),
             ai_price_output_per_mtok_usd=get("AI_PRICE_OUTPUT_PER_MTOK_USD", ""),
+            metrics_enrichment_enabled=parse_bool("METRICS_ENRICHMENT_ENABLED",
+                                                  get("METRICS_ENRICHMENT_ENABLED", "false")),
+            prometheus_url=get("PROMETHEUS_URL", "http://prometheus:9090"),
             remediation_proposal_ttl_hours=int(get("REMEDIATION_PROPOSAL_TTL_HOURS", "24")),
             remediation_stream_key=get("REMEDIATION_STREAM_KEY", "remediation.approved"),
             remediation_consumer_group=get("REMEDIATION_CONSUMER_GROUP", "remediation-executors"),
@@ -299,6 +329,13 @@ class Settings:
             remediation_verify_timeout_s=float(get("REMEDIATION_VERIFY_TIMEOUT_S", "300")),
             simulated_executor_fail_actions=parse_action_list(env.get("SIMULATED_EXECUTOR_FAIL_ACTIONS", "")),
         )
+
+
+def parse_bool(name: str, raw: str) -> bool:
+    value = raw.strip().lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"{name} must be true or false, got '{raw}'")
+    return value == "true"
 
 
 def parse_action_list(raw: str) -> tuple[str, ...]:

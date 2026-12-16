@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the architecture as implemented (Task 001–009). Planned slices are marked as
+This document describes the architecture as implemented (Task 001–010). Planned slices are marked as
 such.
 
 ## Current flow
@@ -16,7 +16,9 @@ Incident API                    POST /api/v1/incidents
   -> Python worker              consumer group incident-investigators (apps/ai-agent-worker)
                                 PROCESSOR_MODE=placeholder (default): deterministic rules, no external call
                                 PROCESSOR_MODE=ai (legacy alias: gemini):
-                                  -> sanitized incident context (allowlist + redaction)
+                                  -> metric snapshot from Prometheus (Alertmanager incidents of services with a
+                                     query template; optional, 3 s at most; see "Metric evidence")
+                                  -> sanitized incident context (allowlist + redaction) + sanitized snapshot
                                   -> LiteLLM gateway (Compose profile "ai")
                                   -> AI_PROVIDER=deepseek: DeepSeek API (deepseek/<DEEPSEEK_MODEL>)
                                      AI_PROVIDER=gemini:   Gemini API (gemini/<GEMINI_MODEL>)
@@ -63,7 +65,7 @@ Browser                    -> dashboard (nginx, Compose profile "ui", 127.0.0.1:
 Local infrastructure (PostgreSQL 17, Redis 8 with append-only persistence) is defined in
 `infra/docker-compose.yml`. core-api (`apps/core-api/Dockerfile`) and the worker are opt-in through the
 Compose profile `worker`; the default `up` starts only PostgreSQL and Redis. Startup order with the
-profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V10, healthcheck
+profile: PostgreSQL healthy + Redis started → core-api (Flyway V1..V11, healthcheck
 `GET /actuator/health/readiness`) healthy → worker (also waits for Redis healthy). The LiteLLM gateway is
 opt-in through the profile `ai`; when that profile is active the worker also waits for the gateway to be
 healthy (`depends_on … required: false`, so the `worker` profile alone does not need it). The
@@ -89,7 +91,7 @@ Prometheus and Alertmanager. Alertmanager waits for core-api healthy; Prometheus
 - Worker (`python -m agent_worker.health`): Redis (ping + both consumer groups, `incident-investigators`
   and `remediation-executors`) **and** PostgreSQL (tables `investigations` (V3), `remediation_proposals`
   and `audit_logs` (V5), `remediation_executions` (V6), `alert_receipts` (V9),
-  `remediation_verifications` (V10)) are both mandatory.
+  `remediation_verifications` (V10), and the column `investigations.evidence` (V11)) are both mandatory.
 
 ## Domain
 
@@ -112,7 +114,8 @@ authorization"): 401 without a valid token, 403 with the wrong role.
 - `GET /api/v1/incidents/{id}`: also `alert` (null, or the Alertmanager episode: `status`, `alertname`,
   `fingerprint`, `startsAt`, `lastSeenAt`, `resolvedAt`). The field is new; the existing fields are unchanged.
 - `GET /api/v1/incidents/{id}/investigation`
-  - `200` with the investigation;
+  - `200` with the investigation, including `evidence` (null, or the metric snapshot the AI received; new in Task 010,
+    other fields unchanged);
   - `404` problem detail titled `Investigation not found` while the worker has not stored a result yet;
   - `404` problem detail titled `Incident not found` for an unknown incident;
   - `400` for a malformed UUID.
@@ -188,7 +191,7 @@ One row per Alertmanager alert **episode**, written only by core-api's webhook.
 | `status` | `FIRING` or `RESOLVED` (CHECK); `resolved_at` is set exactly when RESOLVED (CHECK) |
 | `first_seen_at`, `last_seen_at`, `resolved_at` | `last_seen_at` moves on every repeated notification; `resolved_at` = the alert's `endsAt` |
 
-### Investigations (`investigations`, Flyway V3)
+### Investigations (`investigations`, Flyway V3, V11)
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -203,6 +206,7 @@ One row per Alertmanager alert **episode**, written only by core-api's webhook.
 | `priority` | VARCHAR(10) NULL | e.g. `P1`–`P4` |
 | `category` | VARCHAR(50) NULL | e.g. `availability`, `error-rate`, `latency`, `capacity`, `unclassified` |
 | `processor_version` | VARCHAR(100) NOT NULL | `deterministic-placeholder-v1` or `litellm:gemini/<model>` (the model that produced it); also set on `FAILED` rows |
+| `evidence` | JSONB NULL | V11. The metric snapshot exactly as the AI received it (CHECK `jsonb_typeof = 'object'`); NULL = none was sent: placeholder, fallback, `FAILED`, other sources, services without a template, or Prometheus unavailable |
 | `created_at`, `updated_at` | TIMESTAMPTZ NOT NULL | Default `now()`; `updated_at >= created_at` (CHECK) |
 
 The unique constraints are also the lookup indexes (`incident_id` for the API and the FK, `event_id`
@@ -509,7 +513,8 @@ request either way; only `model` differs, and `processor_version` records it
 the AI cooldown are provider-independent.
 
 ```text
-event -> sanitizer.incident_context() -> POST {LITELLM_BASE_URL}/v1/chat/completions
+event -> metrics_enricher (optional) -> sanitizer.evidence_context()
+      -> sanitizer.incident_context() -> POST {LITELLM_BASE_URL}/v1/chat/completions
       -> LiteLLM (model_list "deepseek/*" with DEEPSEEK_API_KEY, "gemini/*" with GEMINI_API_KEY)
       -> DeepSeek API or Gemini API
       -> JSON answer -> AiInvestigation (strict schema) -> InvestigationResult -> INSERT -> XACK
@@ -517,7 +522,61 @@ event -> sanitizer.incident_context() -> POST {LITELLM_BASE_URL}/v1/chat/complet
 
 **Data minimization.** The request carries only an allowlisted, redacted context: `source`,
 `serviceName`, `severity`, `title`, and from `rawPayload` an `alertname`, an error type and a log
-excerpt. Incident and event IDs, timestamps and all other `rawPayload` keys never leave the worker.
+excerpt. Incident and event IDs, the incident's timestamps and all other `rawPayload` keys never
+leave the worker. With a metric snapshot the request also carries that snapshot: aggregated numbers, error type names and the time window it covers.
+
+### Metric evidence (Prometheus)
+
+An alert only says that a threshold was crossed. In the Task 008 smoke test that gave the model too little: confidence
+15 % and no root cause. Since Task 010 the worker adds how the service behaves and what kind of errors dominate
+(`metrics_enricher.py`).
+
+```text
+incident.created (source "alertmanager", serviceName with a template)
+  -> PrometheusMetricsEnricher      3 x GET /api/v1/query_range (15 min, step 30 s), 1 x GET /api/v1/query (5 min)
+  -> summary                        per metric: now, min, max, last; top 3 error types; window
+  -> sanitizer.evidence_context()   same redaction and injection filter, 60 chars per string, 1500 chars in total
+  -> user message                   own <metric_evidence> block, described as evidence (data), not instructions
+  -> investigations.evidence        the same snapshot -> GET investigation -> dashboard "Evidence"
+any failure -> WARNING, the investigation runs without a snapshot
+```
+
+| Part | Query (job `checkout-demo`) |
+|------|------------------------------|
+| `request_rate` | `sum(rate(checkout_requests_total[1m]))` |
+| `error_ratio` | errors / all checkouts, 1-minute rates (the same window as the alert rule) |
+| `p95_latency` | `histogram_quantile(0.95, …)` over 1 minute |
+| `topErrorTypes` | `topk(3, sum by (error_type) (rate(…{outcome="error"}[5m])) > 0)` |
+
+`now` is the value at the end of the window and null when the series has ended; `last` is the last known value. The
+window also holds `incidentAgeSeconds`: after a long AI outage the metrics may look healthy again, and the model must be
+able to tell why.
+
+**Why fixed templates.** Incident data is untrusted, and a PromQL query built from it would be an injection point: a
+crafted service name could read other services' metrics or run an expensive query. Letting the model write queries has
+the same problem, because the incident text reaches the model. Therefore:
+- The PromQL exists only in `TEMPLATES` in the code. The service name of the incident *selects* a template by exact
+  match; no match means no snapshot and no request.
+- The only inserted value is the job name from the template itself, checked against `^[a-z0-9-]{1,63}$`.
+- Only `GET /api/v1/query` and `/api/v1/query_range` are called, without redirects, proxies or credentials.
+- A fixed query also has a known cost and a known result size, and its numbers match what the alert rule saw.
+- The price: a new service needs a code change (a template and a test). That is deliberate.
+
+**Failure handling.** Evidence helps an investigation and never stops one.
+- All queries together, name resolution included, get 3 seconds. A response is read up to 64 KiB.
+- Timeout, connection error, a status other than 200, an unexpected body or no data at all → WARNING with a fixed
+  reason, and the investigation continues without evidence. It does not count as a processing attempt and does not
+  start the AI cooldown.
+- The snapshot is all or nothing: when one query fails there is no evidence, because half a picture could mislead.
+- No query is sent while the AI cooldown is active or when the placeholder answers.
+- The Redis lock of an investigation is 5 s longer when enrichment is on.
+
+**Settings.** `METRICS_ENRICHMENT_ENABLED` and `PROMETHEUS_URL` (checked at startup). The code default is off. Compose
+turns it on, for every profile: a Compose default cannot depend on a profile. Without the profile `demo` there are no
+Alertmanager incidents from this stack, and an unreachable Prometheus only costs the warning.
+
+`checkout_requests_total` has the label `error_type` for this. Its values are a closed list in checkout-demo (`none` for
+a success), so no request can create new series. The alert rules sum over it and are unchanged.
 
 ### AI safety
 
@@ -545,6 +604,8 @@ other numbers of 12+ digits, IPv4 and IPv6 addresses, and long high-entropy stri
 - The user message wraps the context in one `<incident_data>` … `</incident_data>` block. The context is
   JSON-encoded with `<`, `>` and `&` escaped (`<` …), so incident data cannot forge the closing
   delimiter.
+- A metric snapshot gets its own `<metric_evidence>` … `</metric_evidence>` block with the same escaping. It is evidence
+  to weigh, but untrusted data all the same: label values come from the monitored service.
 - An answer that echoes the system prompt or the delimiters is rejected as invalid output.
 
 **Deterministic input limits.** The same payload always produces the same request (tested).
@@ -560,6 +621,7 @@ other numbers of 12+ digits, IPv4 and IPv6 addresses, and long high-entropy stri
 | Log line | 300 chars (raw lines pre-cut at 1200 chars on a whitespace boundary) | Cut with `…` |
 | Log excerpt | 3000 chars | Cut with `…` |
 | Whole context | 4000 chars (serialized) | Log excerpt shrunk, then dropped; then the annotations |
+| Metric snapshot | 60 chars per string, 1500 chars in total (serialized), separate from the context | Error types dropped from the end; still too large: no snapshot |
 
 Lines are selected before they are redacted (redacting a whole large log is slow), and each selected
 block is redacted separately, so a secret split across the omission marker cannot leak. When anything
@@ -569,9 +631,11 @@ is cut, the context carries a `truncated` list naming the fields, so the model k
 data), `response_format = {"type": "json_object"}`, no `temperature` (newer Gemini models reject it;
 LiteLLM returns HTTP 400), `max_tokens 4096`, HTTP timeout `AI_REQUEST_TIMEOUT_S` (default 30 s,
 validated below the 60 s eventId lock TTL). The gateway's own retries are off (`num_retries: 0`), so
-the worker's pending-entry mechanism is the only retry loop. The prompt version is `v4`: it names `alertDescription` and `runbook` as evidence to weigh
-that is still data. A runbook can therefore favour an action, but the catalog, the risk levels and the human approval
-do not change.
+the worker's pending-entry mechanism is the only retry loop. The prompt version is `v5`.
+Since `v4` the prompt names `alertDescription` and `runbook` as evidence to weigh that is still data. A runbook can therefore favour an action, but the catalog, the risk levels and the human approval
+do not change. `v5` adds the metric evidence: base `rootCause` on it, name the supporting metrics with their values, and
+calibrate `confidence` (above 0.7 only with several independent facts, below 0.3 when the evidence is thin or only
+repeats the alert). The answer schema is unchanged.
 
 **Answer contract** (validated with pydantic, strict, extra keys rejected, duplicate keys rejected,
 answers over 16 000 characters rejected). A markdown code fence is accepted only when it wraps the
@@ -656,7 +720,7 @@ raised `from None`), and gateway error bodies are reduced to their first line, r
 200 characters.
 
 **Evaluation and CI.** `tests/fixtures/ai_eval/` holds evaluation cases (normal incident, prompt
-injection, fake credentials, PII, very long log, oversized payload; invalid, empty, schema-violating,
+injection, fake credentials, PII, very long log, oversized payload, an alert with a metric snapshot; invalid, empty, schema-violating,
 prompt-leaking and fenced model answers) run by `tests/test_ai_eval.py` against a mocked gateway.
 Fake secrets are built at test time from placeholders, so the fixture files contain none. An autouse
 fixture blocks every real HTTP request in the test suite, and CI runs pytest with
@@ -742,8 +806,8 @@ for HIGH) are not implemented and must exist before a HIGH-risk action is execut
 
 APPROVED proposals are executed by the worker: **simulated** by default (Task 005b), or with a real restart of
 allowlisted services (Task 009, `REMEDIATION_EXECUTOR=hybrid`). There is no subprocess, no Docker or Kubernetes
-SDK and no Docker socket anywhere, and `httpx` is used by two modules only (the restart executor and the LiteLLM
-client). A static worker test enforces it.
+SDK and no Docker socket anywhere, and `httpx` is used by three modules only (the restart executor, the LiteLLM
+client and the metrics enricher). A static worker test enforces it.
 
 **Approval → event.** `RemediationService.approve` writes, in one transaction, the conditional status
 UPDATE, the `APPROVED` audit row and the `remediation.approved` outbox row. Only the request that wins
@@ -945,6 +1009,8 @@ AI model, so all of it is rendered as React text nodes. `dangerouslySetInnerHTML
 - After an approval the page polls `GET /api/v1/remediations/{id}/execution` every 2 s until it is
   SUCCEEDED or FAILED, for at most 90 s. A recovery verification that is PENDING (also one found when the page
   loads) is polled every 5 s until it is final; then the page reloads once, for the audit log and the alert.
+- The incident page shows the section "Evidence" when the investigation has a metric snapshot: a table of the metrics
+  (now, min, max, last) and the top error types, as plain text. Without a snapshot the section is absent.
 - The AI cost page calls `/api/v1/ai-usage/summary` for the last 24 hours, 7 days or 31 days.
 
 **Serving.** A multi-stage Dockerfile builds with Node (latest LTS) and copies `dist/` into
@@ -1069,6 +1135,8 @@ Routing groups by `alertname, service`, with `group_wait` 10 s, `group_interval`
 - Authentication: OAuth 2.0 / OIDC (Keycloak or another IdP) as described in "Authentication and
   authorization"; until then tokens are managed with the core-api CLI. With an IdP the dashboard would
   sign in with authorization code + PKCE instead of a pasted token.
+- Metric evidence: templates for more services, recent error messages or deploy events as further evidence (bounded and
+  sanitized the same way), and an evaluation of root causes with and without evidence on real incidents.
 - Alerts: optionally closing an incident when its alert resolves, after review; more alert sources (other webhook
   formats) through the same incident path.
 - Dashboard: an end-to-end test (Playwright) against the real stack in CI, and live updates

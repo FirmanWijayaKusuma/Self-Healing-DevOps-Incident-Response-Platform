@@ -219,7 +219,7 @@ class StreamConsumer(ReconnectingConsumer):
             return Outcome.DUPLICATE
 
         lock_key = self.lock_key(str(event_id))
-        if not self._redis.set(lock_key, s.consumer_name, nx=True, px=s.lock_ttl_ms):
+        if not self._redis.set(lock_key, s.consumer_name, nx=True, px=s.investigation_lock_ttl_ms):
             log.info("event is being processed elsewhere, leaving pending event_id=%s entry_id=%s",
                      event_id, entry_id)
             return Outcome.IN_PROGRESS

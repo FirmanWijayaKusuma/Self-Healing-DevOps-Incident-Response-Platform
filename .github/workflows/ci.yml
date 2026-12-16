@@ -159,7 +159,7 @@ jobs:
           --expect IncidentApiIntegrationTest=3
           --expect OutboxIntegrationTest=2
           --expect OutboxFailureIntegrationTest=2
-          --expect InvestigationIntegrationTest=9
+          --expect InvestigationIntegrationTest=11
           --expect AiUsageIntegrationTest=7
           --expect RemediationIntegrationTest=12
           --expect RemediationExecutionIntegrationTest=8
@@ -224,9 +224,10 @@ jobs:
       - name: Verify integration and AI safety tests ran (none skipped)
         run: >-
           python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
-          --expect tests.test_persistence=11
+          --expect tests.test_persistence=14
           --expect tests.test_backfill=13
-          --expect tests.test_ai_eval=34
+          --expect tests.test_ai_eval=37
+          --expect tests.test_metrics_enricher=119
           --expect tests.test_ai_cooldown=63
           --expect tests.test_deepseek_provider=29
           --expect tests.test_ai_usage_persistence=11
@@ -276,7 +277,7 @@ jobs:
       - name: Verify the tests ran (none skipped)
         run: >-
           python "$GITHUB_WORKSPACE/.github/scripts/check_test_reports.py"
-          --expect tests.test_app=46
+          --expect tests.test_app=60
           --expect tests.test_admin=39
           test-results/junit.xml
 

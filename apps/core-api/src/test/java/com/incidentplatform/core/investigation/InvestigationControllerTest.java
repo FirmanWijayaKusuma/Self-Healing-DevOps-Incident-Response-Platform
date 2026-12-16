@@ -12,6 +12,7 @@ import com.incidentplatform.core.security.WebMvcTestSecurity;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,6 +53,23 @@ class InvestigationControllerTest {
                 .andExpect(jsonPath("$.processorVersion").value("deterministic-placeholder-v1"))
                 .andExpect(jsonPath("$.createdAt").value("2026-12-07T10:00:00Z"))
                 .andExpect(jsonPath("$.updatedAt").value("2026-12-07T10:00:00Z"));
+    }
+
+    @Test
+    void returnsTheEvidenceOrNull() throws Exception {
+        UUID incidentId = UUID.randomUUID();
+        Investigation investigation = investigation(incidentId);
+        when(service.getForIncident(incidentId)).thenReturn(investigation);
+
+        mockMvc.perform(get("/api/v1/incidents/{id}/investigation", incidentId))
+                .andExpect(jsonPath("$.length()").value(14))
+                .andExpect(jsonPath("$.evidence").value((Object) null));
+
+        when(investigation.getEvidence()).thenReturn(
+                Map.of("topErrorTypes", List.of(Map.of("errorType", "db_timeout", "ratePerSecond", 2.31))));
+        mockMvc.perform(get("/api/v1/incidents/{id}/investigation", incidentId))
+                .andExpect(jsonPath("$.evidence.topErrorTypes[0].errorType").value("db_timeout"))
+                .andExpect(jsonPath("$.evidence.topErrorTypes[0].ratePerSecond").value(2.31));
     }
 
     @Test
@@ -96,6 +114,7 @@ class InvestigationControllerTest {
         when(investigation.getPriority()).thenReturn("P2");
         when(investigation.getCategory()).thenReturn("latency");
         when(investigation.getProcessorVersion()).thenReturn("deterministic-placeholder-v1");
+        when(investigation.getEvidence()).thenReturn(null); // a Mockito mock would return an empty map
         when(investigation.getCreatedAt()).thenReturn(at);
         when(investigation.getUpdatedAt()).thenReturn(at);
         return investigation;

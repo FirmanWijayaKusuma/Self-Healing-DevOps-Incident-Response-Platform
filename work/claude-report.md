@@ -1,5 +1,107 @@
 # Claude Code Report
 
+## Task 010: metric evidence from Prometheus for the AI investigation
+
+Date: 2026-12-15 · Status: **Implemented, validated and smoke-tested end to end on the real local stack with DeepSeek (section 4b). All suites green with 0 skipped tests. The enricher was also run in isolation against a real Prometheus and checkout-demo (section 4).** Claude created no token and did not touch `infra/.env`, `graphify-out/` or `infra/secrets/`.
+
+### 1. Change
+
+**checkout-demo:**
+- `POST /chaos/errors` accepts an optional `errorType`: `db_timeout`, `payment_gateway_error`, `inventory_unavailable` or `internal_bug` (default). Anything else is a 400. `GET /chaos` shows it as `error_type`; a reset restores the default.
+- `checkout_requests_total{outcome, error_type}`; a success has `error_type="none"`. The five possible series exist from the start.
+- The alert rules sum over the new label and are unchanged. The promtool test now uses two error types.
+
+**Worker:**
+- `metrics_enricher.py`: four fixed queries for an Alertmanager incident of a service with a template. Result: request rate, error ratio and p95 latency (now, min, max, last over 15 minutes), the top 3 error types and the window.
+- `sanitizer.evidence_context()`: the usual redaction and injection filter, 60 characters per string, 1500 in total.
+- Prompt `v5` with a separate `<metric_evidence>` block. The answer schema is unchanged.
+- Settings `METRICS_ENRICHMENT_ENABLED` and `PROMETHEUS_URL`, checked at startup. Readiness also checks the V11 column.
+
+**core-api:** Flyway V11 `investigations.evidence JSONB NULL` (V1..V10 unchanged); `evidence` in `GET /api/v1/incidents/{id}/investigation` (additive).
+
+**Dashboard:** section "Evidence" on the incident page: metrics table and top error types, as plain text.
+
+**Infra, CI, docs:** Compose and `.env.example` settings, `--expect` counts (new: `test_metrics_enricher`), README, `docs/architecture.md` ("Metric evidence (Prometheus)"), worker and checkout-demo READMEs.
+
+### 2. Files
+
+- New: `metrics_enricher.py`, `test_metrics_enricher.py`, fixture `12_metrics_evidence.json`, `V11__add_investigation_evidence.sql`, `Evidence.tsx`, `evidence.test.tsx`.
+- Changed, worker: `ai_processor.py`, `config.py`, `health.py`, `http_restart.py` (docstring), `main.py`, `persistence.py`, `processor.py`, `redis_consumer.py`, `sanitizer.py`, and the tests `conftest.py`, `test_ai_eval.py`, `test_ai_usage_persistence.py`, `test_persistence.py`, `test_remediation.py`, `test_remediation_executor.py`.
+- Changed, checkout-demo: `app.py`, `test_app.py`, `README.md`.
+- Changed, core-api: `Investigation.java`, `InvestigationResponse.java`, `InvestigationControllerTest.java`, `InvestigationIntegrationTest.java`.
+- Changed, dashboard: `types.ts`, `IncidentDetailPage.tsx`.
+- Changed, other: `ci.yml`, `docker-compose.yml`, `.env.example`, Prometheus rule file (comment only) and its test, `README.md`, `docs/architecture.md`, worker `README.md`, `work/next-steps.md`, this report.
+
+### 3. Design decisions
+
+1. **The incident never becomes part of a query.** The service name selects a template by exact match. The only inserted value is the template's own job name, checked by regex.
+2. **All or nothing.** If one query fails there is no evidence, because half a picture could mislead the model.
+3. **The 3 s limit covers everything.** The queries run in a daemon thread, because httpx does not limit name resolution or the sum of several requests.
+4. **`now` and `last` are separate.** `now` is null when the series has ended; `last` is the last known value.
+5. **`incidentAgeSeconds` was added to the window.** After a long AI outage the metrics may look healthy again, and the model must be able to tell why.
+6. **The enricher runs inside the AI processor**, so nothing is queried during the AI cooldown or in placeholder mode, and a fallback result has no evidence.
+7. **What is stored is what was sent.** The dashboard shows exactly the model's input.
+8. **Compose default `true` for every profile, not only `demo`.** A Compose default cannot depend on a profile (tested). Without `demo` the stack produces no Alertmanager incidents, and an unreachable Prometheus costs at most 3 s and a warning. The code default is `false`.
+9. **Investigation lock 5 s longer** when enrichment is on, so the snapshot does not use up the time reserved for the AI request.
+10. **A missing V11 column counts as an outage**, not as a failed attempt: the worker waits for the migration.
+
+### 4. Validation
+
+| Check | Result |
+|-------|--------|
+| `docker compose config -q`, default and all four profiles | OK |
+| core-api `mvn -B test` | 258 tests, 0 failures, 0 skipped |
+| worker `pytest` | 814 passed, 0 skipped |
+| checkout-demo `pytest` | 99 passed |
+| dashboard `npm ci`, lint, typecheck, test, build | OK, 41 tests |
+| `promtool check rules` / `test rules` | SUCCESS |
+| CI report checks with the `--expect` values, run locally | OK |
+
+**Isolated run** (own Docker network, no published ports, removed afterwards): real checkout-demo image, Prometheus v3.17.0 with the repository's configuration, and the worker image with the real enricher and AI processor. The AI gateway was a stub.
+
+| Situation | Result |
+|-----------|--------|
+| 50 % errors with `db_timeout`, after a short phase with `internal_bug` | Snapshot in 0.08 s: error ratio 0.42 now, 0.48 max; `db_timeout` 0.78/s, `internal_bug` 0.03/s; sent in the prompt. `CheckoutDemoHighErrorRate` fired |
+| checkout-demo stopped for 45 s | Snapshot still available. `now` was not null yet: the 1-minute rate needs up to a minute to end |
+| Prometheus stopped, and an unroutable address | No snapshot after 3.0 s, one WARNING, the investigation completed |
+
+### 4b. Smoke test on the real local stack
+
+Run by the user with the real Prometheus, Alertmanager, core-api, worker and dashboard, and DeepSeek as the AI. Times are local (WIB).
+
+| Step | Result |
+|------|--------|
+| `POST /chaos/errors` with rate 0.5 and `errorType` `db_timeout` | Alert fired; the incident was created automatically at 17:13:30 |
+| Evidence the AI received | Request rate 4.982 requests/s (min 4.274); error ratio 55.84 % (min 0 %); p95 latency 0.0095 s; top error type `db_timeout`, 1.969 errors/s |
+| Root cause | "Most likely a database dependency timeout" |
+| Confidence, category | 50 %, `dependency` |
+| Recommended actions | Specific to the database, with the restart as a fallback |
+| Reasoning | Ruled out latency and a traffic surge, from the normal p95 and the steady request rate. Stated that the evidence does not yet explain **why** the database times out |
+
+The answer follows prompt `v5`: it names the supporting metrics, and the confidence is in the range for one supporting fact (0.3 to 0.7).
+
+**Before and after enrichment** (same alert, `CheckoutDemoHighErrorRate`, 50 % errors, DeepSeek):
+
+| | Task 008, without evidence | Task 010, with evidence |
+|---|---|---|
+| Input about the failure | Alert labels and title | Also request rate, error ratio, p95 latency, top error types |
+| Root cause | Empty | "Most likely a database dependency timeout" |
+| Confidence | 15 % | 50 % |
+| Category | `error-rate` (the symptom) | `dependency` (the suspected cause) |
+| Other causes ruled out | Not recorded | Latency, traffic surge |
+| Recommended actions | Not recorded | Database checks first, restart as a fallback |
+
+This is one run each, not a controlled comparison. Task 009 also added the alert's `description` and `runbook` to the AI context in between (prompt `v4`), and the Task 008 run had no `errorType`. The database root cause can only come from the metric evidence, because `db_timeout` appears nowhere else in the input. How much of the higher confidence comes from the evidence alone was not measured.
+
+### 5. Open points
+
+- **Answer quality rests on one real run** (section 4b), with one error type. The other error types and the latency alert were not tried with a real model. The evaluation fixture uses a fixed model answer, so it checks the request and the storage, not the model.
+- The evidence names the error type, not the reason behind it. Recent error messages or deploy events would be the next kind of evidence (`docs/architecture.md`, "Next steps").
+- Other environments must rebuild the images of core-api, worker, checkout-demo and dashboard (`up -d --build`). core-api applies V11; until then a new worker waits.
+- Investigations from before Task 010 have no evidence; there is no backfill.
+- **Dashboard tests can fail on a busy machine.** In the validation before the commit, 2 of 41 tests failed once (first test of `auth.test.tsx` and one in `incidents.test.tsx`, both older than this task). Five later runs passed. With six runs at once, `incidents.test.tsx` failed in three: the first render took 1.3 to 1.4 s, and Testing Library waits 1 s by default. The tests were left unchanged; a higher `asyncUtilTimeout` in `src/test/setup.ts` should fix it.
+- If `infra/.env` sets neither new variable, the Compose defaults apply and the feature is on.
+
 ## Task 009: real restart of checkout-demo without the Docker socket, plus recovery verification
 
 Date: 2026-12-15 · Status: **Implemented, validated and smoke-tested end to end on the real local stack (section 3b). All suites green with 0 skipped tests. The restart chain was also run in an isolated Compose project (section 3).** Claude did not touch `infra/.env`, `graphify-out/` or the content of `infra/secrets/`, and created no real token; the isolated runs used a fixed dummy string in a temporary folder. The user created the restart token file for the smoke test (git-ignored, not committed).

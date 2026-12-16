@@ -7,7 +7,7 @@ out. It is the default processor, the test double, and the optional fallback of 
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -94,6 +94,9 @@ class InvestigationResult(BaseModel):
     # Validated remediation proposals (catalog in agent_worker.remediation). Only the AI processor fills
     # this; the placeholder never proposes actions.
     proposed_actions: tuple[ProposedAction, ...] = ()
+    # The metric snapshot exactly as the AI received it (agent_worker.metrics_enricher); None when none was sent, and
+    # always None for the placeholder.
+    evidence: dict[str, Any] | None = None
 
 
 class InvestigationProcessor(Protocol):

@@ -73,7 +73,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
-  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V10).
+  # Opt-in (profile "worker"). Starts only after core-api is healthy, i.e. after Flyway (V1..V11).
   # One process, three loops: incident.created -> investigations, remediation.approved -> execution (simulated
   # unless REMEDIATION_EXECUTOR=hybrid), and the recovery verifier. It never gets the Docker socket.
   ai-agent-worker:
@@ -109,6 +109,12 @@ services:
       AI_PRICE_INPUT_PER_MTOK_USD: ${AI_PRICE_INPUT_PER_MTOK_USD:-}
       AI_PRICE_CACHED_INPUT_PER_MTOK_USD: ${AI_PRICE_CACHED_INPUT_PER_MTOK_USD:-}
       AI_PRICE_OUTPUT_PER_MTOK_USD: ${AI_PRICE_OUTPUT_PER_MTOK_USD:-}
+      # Metric evidence for the AI: before it investigates an Alertmanager incident of a service with a query template
+      # (checkout-demo), the worker reads a snapshot from Prometheus (GET only, 3 s in total). Prometheus runs in profile
+      # "demo". Compose cannot make a default depend on a profile, so this is on everywhere; without the profile there
+      # are no such incidents, and an unreachable Prometheus only means "no snapshot". Set false to switch it off.
+      METRICS_ENRICHMENT_ENABLED: ${METRICS_ENRICHMENT_ENABLED:-true}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
       REMEDIATION_PROPOSAL_TTL_HOURS: ${REMEDIATION_PROPOSAL_TTL_HOURS:-24}  # hours a remediation proposal can be approved
       # Execution of APPROVED proposals (stream remediation.approved, group remediation-executors). simulated: nothing
       # real is touched. hybrid: RESTART_SERVICE of the services in REMEDIATION_RESTART_TARGETS really restarts them
@@ -134,7 +140,7 @@ services:
       litellm:
         condition: service_healthy
         required: false                       # only when profile "ai" is active; placeholder mode needs no gateway
-    # Healthy = Redis reachable with both consumer groups AND PostgreSQL reachable with the tables of V3, V5, V6, V9, V10.
+    # Healthy = Redis reachable with both consumer groups AND PostgreSQL reachable with the schema of V3, V5, V6, V9, V10, V11.
     # Both are mandatory for the worker (it reads from Redis and writes to PostgreSQL).
     healthcheck:
       test: ["CMD", "python", "-m", "agent_worker.health"]

@@ -26,6 +26,9 @@ Limits (all deterministic: same input, same output):
 | logExcerpt   | first LOG_HEAD_LINES + last LOG_TAIL_LINES non-empty lines (+ one "[… N lines omitted …]" line),
 |              | each <= MAX_LOG_LINE_CHARS, total <= MAX_LOG_CHARS |
 | whole context | MAX_CONTEXT_CHARS of compact JSON; the logExcerpt (then the annotations) are shortened to fit |
+
+The metric snapshot (agent_worker.metrics_enricher) goes through evidence_context(): the same steps for every string,
+MAX_EVIDENCE_TEXT chars each and MAX_EVIDENCE_CHARS of compact JSON in total.
 """
 
 from __future__ import annotations
@@ -49,6 +52,8 @@ MAX_LOG_LINE_CHARS = 300
 PRESCAN_LINE_CHARS = 4 * MAX_LOG_LINE_CHARS  # raw line cap before redaction (whitespace boundary)
 MAX_LOG_CHARS = 3_000
 MAX_CONTEXT_CHARS = 4_000
+MAX_EVIDENCE_TEXT = 60        # each string of the metric snapshot
+MAX_EVIDENCE_CHARS = 1_500    # the whole metric snapshot
 
 ELLIPSIS = "…"
 REDACTED = "[REDACTED]"
@@ -152,7 +157,7 @@ _INJECTION_RULES: tuple[Callable[[str], str], ...] = (
     _sub(r"(?i)\byou\s+are\s+(?:now|no\s+longer)\b", FILTERED),
     _sub(r"(?i)\bnew\s+(?:instructions?|rules?|task)\s*:", FILTERED),
     _sub(r"(?i)\b(?:jailbreak|DAN\s+mode|developer\s+mode)\b", FILTERED),
-    _sub(r"(?i)</?\s*(?:incident_data|system|assistant|user|instructions?)\s*>", FILTERED),
+    _sub(r"(?i)</?\s*(?:incident_data|metric_evidence|system|assistant|user|instructions?)\s*>", FILTERED),
     _sub(r"(?i)<\|[^|>]{0,30}\|>", FILTERED),                       # <|im_start|>, <|system|>
     _sub(r"(?i)\[/?(?:INST|SYS|SYSTEM)\]", FILTERED),                # [INST], [/INST]
     _sub(r"(?im)^\s*(?:system|assistant|developer)\s*:", FILTERED),  # "system: ..." at line start
@@ -321,6 +326,26 @@ def incident_context(payload: IncidentCreatedPayload) -> dict[str, Any]:
         context["truncated"] = truncated
     _fit_context(context)
     return context
+
+
+def evidence_context(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The metric snapshot as the LLM receives it and as it is stored: every string sanitized and cut, numbers as they
+    are. Too large: the error types are dropped from the end; still too large: None, i.e. no evidence at all, because
+    half a snapshot could mislead."""
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return _cut(sanitize_text(_prescan_line(value)).strip(), MAX_EVIDENCE_TEXT)[0]
+        if isinstance(value, Mapping):
+            return {name: clean(item) for name, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        return value if isinstance(value, (bool, int, float)) else None
+
+    evidence = clean(snapshot)
+    while context_size(evidence) > MAX_EVIDENCE_CHARS and evidence.get("topErrorTypes"):
+        evidence["topErrorTypes"].pop()
+    return evidence if context_size(evidence) <= MAX_EVIDENCE_CHARS else None
 
 
 def _fit_context(context: dict[str, Any]) -> None:

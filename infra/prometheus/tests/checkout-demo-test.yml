@@ -5,12 +5,15 @@ rule_files:
 evaluation_interval: 15s
 
 tests:
-  # 30 % errors (15 of 50 checkouts per 10 s): pending during the first minute, firing after `for: 1m`.
+  # 30 % errors (15 of 50 checkouts per 10 s, of two error types: neither is above 20 % alone, the rule adds them up):
+  # pending during the first minute, firing after `for: 1m`. The alert has no error_type label.
   - interval: 10s
     input_series:
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error"}'
-        values: '0+15x40'
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success"}'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error", error_type="db_timeout"}'
+        values: '0+10x40'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error", error_type="internal_bug"}'
+        values: '0+5x40'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success", error_type="none"}'
         values: '0+35x40'
     alert_rule_test:
       - eval_time: 45s
@@ -30,9 +33,9 @@ tests:
   # 5 % errors (5 of 100 per 10 s): below the threshold, never fires.
   - interval: 10s
     input_series:
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error"}'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error", error_type="internal_bug"}'
         values: '0+5x40'
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success"}'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success", error_type="none"}'
         values: '0+95x40'
     alert_rule_test:
       - eval_time: 2m
@@ -45,9 +48,9 @@ tests:
   # No traffic at all: 0/0 is NaN, which must not fire.
   - interval: 10s
     input_series:
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error"}'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="error", error_type="internal_bug"}'
         values: '0x40'
-      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success"}'
+      - series: 'checkout_requests_total{job="checkout-demo", instance="checkout-demo:8090", outcome="success", error_type="none"}'
         values: '0x40'
     alert_rule_test:
       - eval_time: 3m

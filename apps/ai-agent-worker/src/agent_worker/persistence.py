@@ -1,4 +1,4 @@
-"""Durable investigation storage in PostgreSQL (table `investigations`, Flyway V3 in apps/core-api).
+"""Durable investigation storage in PostgreSQL (table `investigations`, Flyway V3 and V11 in apps/core-api).
 
 PostgreSQL is the source of truth for idempotency: the UNIQUE(event_id) constraint guarantees that
 a duplicate event never creates a second investigation, whatever happens in Redis.
@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 import psycopg
@@ -84,6 +84,7 @@ class InvestigationRecord:
     category: str | None
     processor_version: str
     proposals: tuple[ProposalRecord, ...] = ()
+    evidence: dict[str, Any] | None = None  # the metric snapshot the AI received; None -> SQL NULL
 
     @classmethod
     def completed(cls, result: InvestigationResult) -> InvestigationRecord:
@@ -105,6 +106,7 @@ class InvestigationRecord:
             category=result.category,
             processor_version=result.processor,
             proposals=tuple(ProposalRecord.of(proposal) for proposal in result.proposed_actions),
+            evidence=result.evidence,
         )
 
     @classmethod
@@ -141,8 +143,8 @@ class InvestigationRepository(Protocol):
 _INSERT = """
     INSERT INTO investigations
         (id, incident_id, event_id, status, summary, root_cause, confidence, recommended_actions,
-         priority, category, processor_version)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         priority, category, processor_version, evidence)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT DO NOTHING
     RETURNING id
 """
@@ -161,6 +163,10 @@ _INSERT_AUDIT = """
 """
 
 REQUIRED_TABLES = (("investigations", "V3"), ("remediation_proposals", "V5"), ("audit_logs", "V5"))
+_HAS_EVIDENCE = """
+    SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = 'public' AND table_name = 'investigations' AND column_name = 'evidence')
+"""
 
 
 class PostgresInvestigationRepository:
@@ -176,9 +182,9 @@ class PostgresInvestigationRepository:
                 yield conn
         except (PoolTimeout, psycopg.OperationalError, psycopg.InterfaceError) as exc:
             raise DatabaseUnavailableError(f"{type(exc).__name__}: {exc}") from exc
-        except errors.UndefinedTable as exc:
+        except (errors.UndefinedTable, errors.UndefinedColumn) as exc:
             raise DatabaseUnavailableError(
-                f"{exc.diag.message_primary}; core-api must apply the Flyway migrations (V3, V5)") from exc
+                f"{exc.diag.message_primary}; core-api must apply the Flyway migrations (V3, V5, V11)") from exc
 
     def exists_for_event(self, event_id: UUID) -> bool:
         with self._connection() as conn:
@@ -190,6 +196,7 @@ class PostgresInvestigationRepository:
             record.id, record.incident_id, record.event_id, record.status.value, record.summary,
             record.root_cause, record.confidence, Jsonb(list(record.recommended_actions)),
             record.priority, record.category, record.processor_version,
+            None if record.evidence is None else Jsonb(record.evidence),
         )
         try:
             with self._connection() as conn:
@@ -221,10 +228,14 @@ class PostgresInvestigationRepository:
         with self._connection() as conn:
             missing = [(table, version) for table, version in REQUIRED_TABLES
                        if not conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{table}",)).fetchone()[0]]
+            has_evidence = conn.execute(_HAS_EVIDENCE).fetchone()[0]
         if missing:
             tables = ", ".join(f"'{table}' ({version})" for table, version in missing)
             raise DatabaseUnavailableError(
                 f"table(s) {tables} do not exist yet; start core-api once so Flyway applies the migrations")
+        if not has_evidence:
+            raise DatabaseUnavailableError("column 'investigations.evidence' (V11) does not exist yet; start the current "
+                                           "core-api once so Flyway applies the migrations")
 
 
 def build_pool(settings: Settings) -> ConnectionPool:

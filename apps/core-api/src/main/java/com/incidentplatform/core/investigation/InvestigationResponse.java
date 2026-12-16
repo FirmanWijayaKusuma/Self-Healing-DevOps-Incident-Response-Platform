@@ -3,6 +3,7 @@ package com.incidentplatform.core.investigation;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public record InvestigationResponse(
@@ -17,6 +18,7 @@ public record InvestigationResponse(
         String priority,
         String category,
         String processorVersion,
+        Map<String, Object> evidence,
         Instant createdAt,
         Instant updatedAt) {
 
@@ -33,6 +35,7 @@ public record InvestigationResponse(
                 investigation.getPriority(),
                 investigation.getCategory(),
                 investigation.getProcessorVersion(),
+                investigation.getEvidence(),
                 investigation.getCreatedAt(),
                 investigation.getUpdatedAt());
     }

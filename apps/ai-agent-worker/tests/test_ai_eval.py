@@ -4,10 +4,12 @@ builder, response validation and consumer, with LiteLLM mocked (no network, no A
 Fixture format (JSON):
   incident        source/serviceName/severity/title/rawPayload of the incident.created payload
   generate        optional: log_lines {template, count}, long_line_at, long_line_chars, pad_bytes
+  snapshot        optional: the metric snapshot the enricher returns for the incident
   model_response  {"json": {...}} or {"content": "..."}; "fenced": true wraps the JSON in ```json
   expect          outcome (completed | invalid_output), context, context_must_contain,
                   request_must_not_contain, truncated, max_user_message_chars, result,
-                  result_must_not_contain, error_contains, error_mentions
+                  result_must_not_contain, error_contains, error_mentions, evidence_is_the_snapshot,
+                  user_message_must_contain, system_prompt_must_contain
 
 Fake credentials are written as {{FAKE_*}} placeholders and expanded here from strings built by
 concatenation, so no key-shaped literal is stored in the repository.
@@ -27,6 +29,8 @@ from conftest import make_envelope, make_fields
 from agent_worker.ai_processor import (
     DATA_CLOSE,
     DATA_OPEN,
+    EVIDENCE_CLOSE,
+    EVIDENCE_OPEN,
     SYSTEM_PROMPT,
     FallbackProcessor,
     GeminiInvestigationProcessor,
@@ -115,9 +119,17 @@ class Gateway:
                                                       "message": {"role": "assistant", "content": self.content}}]})
 
 
-def gemini(gateway: Gateway) -> GeminiInvestigationProcessor:
+class StaticEnricher:
+    def __init__(self, snapshot: dict | None) -> None:
+        self._snapshot = snapshot
+
+    def snapshot(self, event) -> dict | None:
+        return self._snapshot
+
+
+def gemini(gateway: Gateway, fixture: dict) -> GeminiInvestigationProcessor:
     client = LiteLlmClient("http://litellm:4000", MASTER_KEY, 5, transport=httpx.MockTransport(gateway))
-    return GeminiInvestigationProcessor(client, MODEL_ID)
+    return GeminiInvestigationProcessor(client, MODEL_ID, enricher=StaticEnricher(fixture.get("snapshot")))
 
 
 def user_message(body: dict) -> str:
@@ -158,7 +170,7 @@ def fixture(request) -> dict:
 def test_there_is_a_fixture_for_every_required_scenario():
     stems = {p.stem.split("_", 1)[1] for p in FIXTURES}
     assert {"normal", "prompt_injection", "fake_credentials", "pii", "long_log", "invalid_response",
-            "empty_response"} <= stems
+            "empty_response", "metrics_evidence"} <= stems
 
 
 # ---- processor: request, validation, result ----------------------------------------------------------
@@ -167,7 +179,7 @@ def test_processor(fixture, caplog):
     caplog.set_level(logging.DEBUG)
     expect = fixture["expect"]
     gateway = Gateway(model_content(fixture))
-    processor = gemini(gateway)
+    processor = gemini(gateway, fixture)
 
     if expect["outcome"] == "completed":
         result = processor.process(event_for(fixture))
@@ -194,6 +206,14 @@ def test_processor(fixture, caplog):
         assert text in json.dumps(context, ensure_ascii=False), text
     for text in expect.get("request_must_not_contain", []):
         assert text not in user, text
+    for text in expect.get("user_message_must_contain", []):
+        assert text in user, text
+    for text in expect.get("system_prompt_must_contain", []):
+        assert text in body["messages"][0]["content"], text
+    evidence = None
+    if EVIDENCE_OPEN in user:
+        evidence = json.loads(user.split(EVIDENCE_OPEN, 1)[1].split(EVIDENCE_CLOSE, 1)[0])
+    assert evidence == (fixture["snapshot"] if expect.get("evidence_is_the_snapshot") else None)
     raw_request = json.dumps(body, ensure_ascii=False)
     for secret in secrets_in(fixture):
         assert secret not in raw_request, "secret in request"
@@ -204,6 +224,7 @@ def test_processor(fixture, caplog):
         assert forbidden not in user  # IDs, timestamps and the raw payload never leave the worker
 
     if expect["outcome"] == "completed":
+        assert result.evidence == evidence
         for key, value in expect.get("result", {}).items():
             assert getattr(result, key) == value, key
         stored = json.dumps([result.summary, result.root_cause, *result.recommended_actions])
@@ -218,7 +239,7 @@ def test_same_fixture_always_produces_the_same_request(fixture):
     first, second = Gateway(model_content(fixture)), Gateway(model_content(fixture))
     for gateway in (first, second):
         try:
-            gemini(gateway).process(event_for(fixture))
+            gemini(gateway, fixture).process(event_for(fixture))
         except InvalidProcessorOutputError:
             pass
     assert first.bodies == second.bodies  # sanitizing and truncation are deterministic
@@ -231,7 +252,7 @@ def test_consumer_with_fallback(fixture, caplog):
     client = fakeredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
     repo = FakeInvestigationRepository()
     gateway = Gateway(model_content(fixture))
-    processor = FallbackProcessor(gemini(gateway), PlaceholderInvestigationProcessor())
+    processor = FallbackProcessor(gemini(gateway, fixture), PlaceholderInvestigationProcessor())
     consumer = StreamConsumer(client, Settings(consumer_name="eval", block_ms=1, claim_min_idle_ms=0,
                                                max_delivery_attempts=3), processor, repo)
     consumer.ensure_group()
@@ -247,6 +268,7 @@ def test_consumer_with_fallback(fixture, caplog):
         [record] = repo.rows.values()
         assert record.status is InvestigationStatus.COMPLETED
         assert record.processor_version == f"litellm:gemini/{MODEL_ID}"
+        assert (record.evidence is not None) == bool(fixture["expect"].get("evidence_is_the_snapshot"))
     else:
         # Invalid AI output: not acked, nothing stored, and the placeholder fallback is NOT used.
         assert outcome == [Outcome.FAILED] and pending == [entry_id]

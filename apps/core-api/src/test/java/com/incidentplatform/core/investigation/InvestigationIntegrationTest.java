@@ -24,7 +24,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * V3 schema and the read endpoint against real PostgreSQL. Rows are inserted with plain SQL, the same
+ * V3 and V11 schema and the read endpoint against real PostgreSQL. Rows are inserted with plain SQL, the same
  * way the Python worker writes them, because core-api itself never writes investigations.
  */
 @SpringBootTest
@@ -96,6 +96,44 @@ class InvestigationIntegrationTest {
     }
 
     @Test
+    void returnsTheEvidenceWrittenByTheWorker() throws Exception {
+        UUID incidentId = createIncident();
+        insertCompleted(incidentId, UUID.randomUUID());
+        mockMvc.perform(get("/api/v1/incidents/{id}/investigation", incidentId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.evidence").value((Object) null));
+
+        setEvidence(incidentId, """
+                {"source": "prometheus", "window": {"from": "2026-12-15T09:01:30Z", "stepSeconds": 30},
+                 "metrics": [{"name": "error_ratio", "unit": "ratio", "now": null, "max": 0.52}],
+                 "topErrorTypes": [{"errorType": "<b>db_timeout</b>", "ratePerSecond": 2.31}]}
+                """);
+        mockMvc.perform(get("/api/v1/incidents/{id}/investigation", incidentId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.summary").value("summary"))
+                .andExpect(jsonPath("$.evidence.source").value("prometheus"))
+                .andExpect(jsonPath("$.evidence.window.from").value("2026-12-15T09:01:30Z"))
+                .andExpect(jsonPath("$.evidence.window.stepSeconds").value(30))
+                .andExpect(jsonPath("$.evidence.metrics[0].now").value((Object) null))
+                .andExpect(jsonPath("$.evidence.metrics[0].max").value(0.52))
+                .andExpect(jsonPath("$.evidence.topErrorTypes[0].errorType").value("<b>db_timeout</b>"));
+    }
+
+    @Test
+    void evidenceIsAJsonObjectOrSqlNull() {
+        UUID incidentId = createIncidentUnchecked();
+        insertCompleted(incidentId, UUID.randomUUID());
+
+        for (String invalid : new String[] {"null", "[]", "\"text\"", "1"}) {
+            assertThatThrownBy(() -> setEvidence(incidentId, invalid))
+                    .as(invalid)
+                    .isInstanceOf(DataIntegrityViolationException.class)
+                    .hasMessageContaining("investigations_evidence_check");
+        }
+        setEvidence(incidentId, null);
+    }
+
+    @Test
     void returns404WhileIncidentHasNoInvestigation() throws Exception {
         UUID incidentId = createIncident();
 
@@ -156,6 +194,10 @@ class InvestigationIntegrationTest {
     @Test
     void repositoryExposesNoWriteOperations() {
         assertThat(CrudRepository.class.isAssignableFrom(InvestigationRepository.class)).isFalse();
+    }
+
+    private void setEvidence(UUID incidentId, String json) {
+        jdbcTemplate.update("UPDATE investigations SET evidence = ?::jsonb WHERE incident_id = ?", json, incidentId);
     }
 
     private void insertCompleted(UUID incidentId, UUID eventId) {
