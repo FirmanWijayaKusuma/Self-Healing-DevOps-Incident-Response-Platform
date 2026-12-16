@@ -99,7 +99,10 @@ This is one run each, not a controlled comparison. Task 009 also added the alert
 - The evidence names the error type, not the reason behind it. Recent error messages or deploy events would be the next kind of evidence (`docs/architecture.md`, "Next steps").
 - Other environments must rebuild the images of core-api, worker, checkout-demo and dashboard (`up -d --build`). core-api applies V11; until then a new worker waits.
 - Investigations from before Task 010 have no evidence; there is no backfill.
-- **Dashboard tests can fail on a busy machine.** In the validation before the commit, 2 of 41 tests failed once (first test of `auth.test.tsx` and one in `incidents.test.tsx`, both older than this task). Five later runs passed. With six runs at once, `incidents.test.tsx` failed in three: the first render took 1.3 to 1.4 s, and Testing Library waits 1 s by default. The tests were left unchanged; a higher `asyncUtilTimeout` in `src/test/setup.ts` should fix it.
+- **Fixed after the Task 010 commit: two dashboard tests failed at random on a busy machine.** Both are older than this task, and they had different causes. No application code was changed.
+  - `incidents.test.tsx`: the first render took 1.3 to 1.4 s, and Testing Library waits 1 s by default. Fixed with `asyncUtilTimeout: 5000` in `src/test/setup.ts`.
+  - `auth.test.tsx`: the `signIn` helper typed a 48-character token key by key, which took up to 5.7 s under load and exceeded Vitest's limit of 5 s per test. `asyncUtilTimeout` does not cover that limit. Fixed by pasting the token (`user.paste`) in `src/test/render.tsx`.
+  - Stress test, full suite, six processes at once: 4 of 18 runs failed with the first fix only (all in `auth.test.tsx`), and 0 of 24 with both. The sign-in test now takes 0.9 to 1.5 s under that load.
 - If `infra/.env` sets neither new variable, the Compose defaults apply and the feature is on.
 
 ## Task 009: real restart of checkout-demo without the Docker socket, plus recovery verification
