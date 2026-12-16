@@ -76,6 +76,10 @@ Prometheus and Alertmanager. Alertmanager waits for core-api healthy; Prometheus
 *started*, because an unhealthy or stopped checkout-demo is exactly what it must report. All demo ports are on
 127.0.0.1 (8090, 9090, 9093).
 
+Every published port of every profile is bound to 127.0.0.1, core-api (8080), PostgreSQL (5432) and Redis (6379)
+included; a CI check fails otherwise. Containers reach each other by service name on the Compose network. Redis has no
+password and PostgreSQL has a default one, so neither may be exposed as configured here.
+
 ### Health semantics
 
 - `/actuator/health`: **diagnostic**, public. It is DOWN/503 when any component (`db`, `redis`,

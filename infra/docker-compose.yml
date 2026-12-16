@@ -7,8 +7,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-incident_platform}
       POSTGRES_USER: ${POSTGRES_USER:-incident}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-incident}
+    # Every published port in this file is bound to loopback (checked in CI). Containers use the service names.
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -24,7 +25,7 @@ services:
     # Append-only file so stream entries survive container restarts.
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"   # no password: must stay on loopback
     volumes:
       - redis-data:/data
     healthcheck:
@@ -58,7 +59,7 @@ services:
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-100}
       DB_CONNECTION_TIMEOUT_MS: ${DB_CONNECTION_TIMEOUT_MS:-3000}
     ports:
-      - "${CORE_API_PORT:-8080}:8080"
+      - "127.0.0.1:${CORE_API_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy

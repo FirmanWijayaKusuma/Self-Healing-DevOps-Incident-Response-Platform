@@ -80,6 +80,28 @@ jobs:
           print("demo: loopback ports, pinned images, token as a read-only file")
           '
 
+      - name: Every published port of every profile is bound to 127.0.0.1
+        run: |
+          docker compose -f infra/docker-compose.yml --profile "*" config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          expected = {"postgres", "redis", "core-api", "ai-agent-worker", "litellm", "dashboard", "checkout-demo",
+                      "prometheus", "alertmanager"}
+          assert expected <= set(services), "profiles are missing: " + str(expected - set(services))
+          bad, count = [], 0
+          for name, service in services.items():
+              if service.get("network_mode") == "host":
+                  bad.append(name + ": network_mode host")
+              for port in service.get("ports") or []:
+                  count += 1
+                  if port.get("host_ip") != "127.0.0.1":
+                      bad.append(name + ": " + json.dumps(port))
+          if bad or not count:
+              sys.exit("ports not bound to 127.0.0.1:\n" + "\n".join(bad))
+          print(count, "published ports, all on 127.0.0.1")
+          '
+
       - name: Remediation is simulated by default, the restart token is a read-only file, no service gets the Docker socket
         run: |
           docker compose --env-file infra/.env.example -f infra/docker-compose.yml \
