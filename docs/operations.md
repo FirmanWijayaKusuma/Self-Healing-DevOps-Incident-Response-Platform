@@ -220,8 +220,9 @@ The container is nginx running as a non-root user. It serves the static build an
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`. Its access
 log holds method, path, status and timing only: no headers, no query string.
 
-If the dashboard answers 502 after core-api was recreated, restart it: nginx looks up the address of core-api only when
-it starts, and its healthcheck does not notice. `docker compose -f infra/docker-compose.yml --profile ui restart dashboard`
+nginx looks up the address of core-api again at most every 10 s (Docker's DNS), so the dashboard keeps working when
+core-api is recreated with a new address. While core-api is down, `/api/` answers 502 or 504, and the dashboard stays
+healthy: its healthcheck (`/healthz`) covers nginx only.
 
 Development without Docker (core-api on `localhost:8080`; Vite proxies `/api` to it):
 
